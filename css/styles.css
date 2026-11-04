@@ -4382,6 +4382,8 @@ body.nebula-word-themed .nebula-card {
 
 .meaning-display {
     padding: var(--spacing-xl);
+    /* 右下角「编辑释义/例句」热区的定位基准 */
+    position: relative;
     --md-bg1: var(--primary-light);
     --md-bg2: var(--primary-light);
     background: linear-gradient(135deg, var(--md-bg1) 0%, var(--md-bg2) 100%);
@@ -4419,6 +4421,67 @@ body.nebula-word-themed .nebula-card {
 .meaning-display.meaning-correct .example-sentence { border-left-color: var(--success); }
 .meaning-display.meaning-warning .example-sentence { border-left-color: var(--warning); }
 .meaning-display.meaning-error .example-sentence { border-left-color: var(--error); }
+
+/* ===== 模式1 / 模式2：释义就地编辑（右下角热区按钮） =====
+   只有鼠标进入右下角热区才浮出编辑按钮，平时完全隐藏，不干扰答题；
+   进入编辑后按钮常显并变为「确认」，点击即保存到用户配置 */
+.corner-edit {
+    position: absolute;
+    /* 与模式1 正确选项右下角按钮同一套边界：离卡片边缘留出内边距，不贴边 */
+    right: 8px;
+    bottom: 8px;
+    width: 52px;
+    height: 52px;
+    z-index: 12;
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-end;
+    /* 热区本身不拦截点击（否则会挡住内容边角），只有浮出的按钮可点 */
+    pointer-events: none;
+}
+/* 与「记得么」的 .label-edit-btn 保持同一套外观：透明底、无边框、仅图标 */
+.corner-edit-btn {
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font-size: 0.85rem;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s ease, color 0.15s ease;
+}
+.corner-edit.show .corner-edit-btn { opacity: 0.6; pointer-events: auto; }
+.corner-edit-btn:hover { opacity: 1; }
+.corner-edit.editing .corner-edit-btn { opacity: 1; color: var(--primary-color); pointer-events: auto; }
+/* 模式1：按钮贴在「正确选项」按钮的右下角，只有正确作答后才生成 */
+.option-btn .option-edit-btn {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    z-index: 5;
+}
+.option-btn .option-edit-btn.show { opacity: 0.6; pointer-events: auto; }
+.option-btn .option-edit-btn.editing { opacity: 1; color: var(--primary-color); pointer-events: auto; }
+/* 触屏设备没有 hover：弱化常显，保证移动端也能进入编辑 */
+@media (hover: none) {
+    .corner-edit-btn,
+    .option-btn .option-edit-btn { opacity: 0.6; pointer-events: auto; }
+}
+/* 编辑态文本：虚线框提示可编辑 */
+.option-text.editing,
+.meaning-text.editing,
+.example-sentence.editing {
+    outline: 1px dashed var(--primary-color);
+    outline-offset: 3px;
+    border-radius: 4px;
+    cursor: text;
+}
+/* 选项文字进入编辑时不要继承按钮的禁用/悬停观感 */
+.option-btn:has(.option-text[contenteditable="true"]) {
+    cursor: text;
+}
 
 .meaning-content {
     margin-bottom: var(--spacing-md);
@@ -7284,7 +7347,8 @@ body.spell-cursor-on.spell-typing .letter-slot.active {
     color: var(--error);
 }
 
-/* 收藏星标（uicon）：已收藏为金色实心，未收藏为 favorite-gray 基础线条样式 */
+/* 收藏星标（uicon）三态：首选词单为金色实心；其他词单为金色描边（不带 favorite-gray）；
+   从未收藏为 favorite-gray 灰色描边 */
 .favorite-icon {
     font-style: normal;
     color: #FFC83D;
@@ -7391,6 +7455,30 @@ body.spell-cursor-on.spell-typing .letter-slot.active {
     flex-wrap: wrap;
     gap: var(--spacing-sm);
     margin-top: var(--spacing-sm);
+}
+
+/* 拼写模式：快捷操作栏置于拼写区下方，与拼写区间距收紧 */
+.mode-spell-word .spell-input-area {
+    margin-bottom: var(--spacing-sm);
+}
+
+.spell-card-options {
+    margin-top: 0.75rem;
+    /* 默认淡出，悬浮该区域才显示，减少信息干扰（透明元素仍占位可被 hover 命中） */
+    opacity: 0;
+    transition: opacity var(--transition-fast);
+}
+
+.spell-card-options:hover,
+.spell-card-options:focus-within {
+    opacity: 1;
+}
+
+/* 触屏设备无 hover：常显，避免功能不可达 */
+@media (hover: none) {
+    .spell-card-options {
+        opacity: 1;
+    }
 }
 
 .btn-word-option {
