@@ -220,6 +220,7 @@ const Storage = {
             // 若删除的是当前登录用户，同时清除登录态
             if (this.getCurrentUser() === username) {
                 localStorage.removeItem('wordMemory_currentUser');
+                this._invalidateConfigCache();
             }
             // 同步删除 user/ 目录下对应的配置文件（游客不落盘，无需处理）
             if (username !== '游客' && this.isFileSystemReady()) {
@@ -393,6 +394,8 @@ const Storage = {
     // 设置当前登录用户
     setCurrentUser(username) {
         this._installMirrorHook(); // 安装独立键镜像钩子（幂等）
+        this._installConfigFlushHooks(); // 安装合并落盘钩子（幂等）
+        this._invalidateConfigCache(); // 切号：丢弃上一个账号的内存配置
         localStorage.setItem('wordMemory_currentUser', username);
         // 登录加载闸（数据丢失防护）：本机缓存缺失或为空壳时，先异步从 user_<name>.json
         // 读取真实配置并装入缓存；在读取完成前（以及读取失败时）禁止任何回写。
@@ -578,6 +581,7 @@ const Storage = {
                 console.warn('合并用户配置失败:', e);
             }
         }
+        this._invalidateConfigCache();
     },
 
     // 递归深度合并：用 defaults 补齐 target 缺失的字段（保持 target 已有数据不变）
@@ -616,38 +620,137 @@ const Storage = {
         chartSheet: 'basicSettings'
     },
 
-    // 获取完整用户配置对象
+    // 内存中的用户配置缓存：一次读取后复用同一对象，避免每次作答都对整份配置
+    // （可达数 MB）反复 JSON.parse；保存也只改内存，真正落盘合并到空闲时一次完成。
+    _configCache: null,
+    _configCacheKey: null,
+    // 落盘调度：多次保存合并成一次，到了空闲时再序列化写盘，绝不阻塞作答/切题
+    _configFlushTimer: null,
+    _configFlushPending: false,
+    _configDirtyAt: 0,
+
+    // 获取完整用户配置对象（内存缓存优先；账号/外部改动时由 _invalidateConfigCache 失效）
     getUserConfig() {
         const key = this.getUserConfigKey();
         if (!key) return null;
+        if (this._configCacheKey === key) return this._configCache;
+        return this._reloadConfigCache(key);
+    },
+
+    // 从 localStorage 重新解析配置到缓存
+    _reloadConfigCache(key) {
         try {
-            return JSON.parse(localStorage.getItem(key));
+            const config = JSON.parse(localStorage.getItem(key));
+            this._configCache = config;
+            this._configCacheKey = key;
+            return config;
         } catch (e) {
             console.error('读取用户配置失败:', e);
+            this._configCache = null;
+            this._configCacheKey = key;
             return null;
         }
     },
 
-    // 保存完整用户配置对象
+    // 丢弃缓存：账号切换、外部导入/文件覆盖后调用，下次读取重新解析
+    _invalidateConfigCache() {
+        this._configCache = null;
+        this._configCacheKey = null;
+    },
+
+    // 保存完整用户配置对象：只更新内存缓存并登记一次后台落盘，调用方立即返回
     saveUserConfig(config) {
         const key = this.getUserConfigKey();
-        if (key && config) {
-            // 打上保存时间戳：供加载时与 user/ 文件比较谁更新（换端/手动替换文件后能正确取舍）
-            config.updatedAt = new Date().toISOString();
-            // 先同步独立键镜像（收藏词单 / 授权码 / AI 模型选择 / 练习配置等），保证 json 完整
-            try { this._syncExtrasToConfig(config); } catch (e) { /* 忽略 */ }
+        if (!key || !config) return false;
+        // 打上保存时间戳：供加载时与 user/ 文件比较谁更新（换端/手动替换文件后能正确取舍）
+        config.updatedAt = new Date().toISOString();
+        // 同步独立键镜像（收藏词单 / 授权码 / AI 模型选择 / 练习配置等），保证 json 完整
+        try { this._syncExtrasToConfig(config); } catch (e) { /* 忽略 */ }
+        this._configCache = config;
+        this._configCacheKey = key;
+        this._scheduleConfigFlush();
+        return true;
+    },
+
+    // 合并落盘调度：停顿一个「作答间空档」就写，连续快刷也最多攒 1.5s。
+    // 这样即使进程崩溃，最多只丢最近 1~2 个词的记录。
+    _scheduleConfigFlush() {
+        const now = Date.now();
+        if (!this._configDirtyAt) this._configDirtyAt = now;
+        if (this._configFlushPending) return; // 已有排队中的落盘：届时会带上最新内存
+        if (this._configFlushTimer) clearTimeout(this._configFlushTimer);
+        // 350ms 没有新保存即写（正好落在两次作答之间）；距首次改动达 1.5s 则立即写
+        const wait = Math.max(0, Math.min(350, 1500 - (now - this._configDirtyAt)));
+        this._configFlushTimer = setTimeout(() => {
+            this._configFlushTimer = null;
+            this._configFlushPending = true;
+            const run = () => {
+                if (!this._configFlushPending) return; // 已被 flushConfigNow 抢先落盘
+                this._configFlushPending = false;
+                this._configDirtyAt = 0;
+                this._flushConfigToStorage();
+            };
+            if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+                // 空闲时再序列化/写盘，避免抢占作答动画与切题渲染的主线程
+                window.requestIdleCallback(run, { timeout: 250 });
+            } else {
+                run();
+            }
+        }, wait);
+    },
+
+    // user/ 文件镜像节流：本地缓存（崩溃恢复所依赖）每次都写；
+    // 文件带 2 空格缩进、体积更大，练习期间最多每 10s 镜像一次，关页/手动保存强制写。
+    FILE_MIRROR_MIN_INTERVAL: 10000,
+    _lastFileMirrorAt: 0,
+
+    // 立即完成一次落盘：localStorage 同步写入 + user/ 文件异步镜像
+    _flushConfigToStorage(forceFileMirror) {
+        const key = this.getUserConfigKey();
+        const config = this.getUserConfig();
+        if (!key || !config) return;
+        config.updatedAt = new Date().toISOString();
+        try { this._syncExtrasToConfig(config); } catch (e) { /* 忽略 */ }
+        try {
             localStorage.setItem(key, JSON.stringify(config));
-            // 实时镜像写入本地 user/ 文件夹（异步，失败不影响主流程）
-            this.writeConfigToFile(config).then((ok) => {
-                // 写盘成功即已落盘；失败/不可用则标记，界面会在昵称末尾显示感叹号提示
-                this._setConfigDirty(!ok && this.getCurrentUser() !== '游客');
-            }).catch((e) => {
-                console.warn('写入本地配置文件失败:', e);
-                this._setConfigDirty(this.getCurrentUser() !== '游客');
-            });
-            return true;
+        } catch (e) {
+            console.warn('配置落盘失败（可能容量不足）:', e);
+            return;
         }
-        return false;
+        // 文件镜像有独立的写入串行链，频繁触发只会排队堆积，故按间隔节流
+        const now = Date.now();
+        if (!forceFileMirror && now - this._lastFileMirrorAt < this.FILE_MIRROR_MIN_INTERVAL) return;
+        this._lastFileMirrorAt = now;
+        // 异步镜像写入本地 user/ 文件夹（失败不影响主流程）
+        this.writeConfigToFile(config).then((ok) => {
+            // 写盘成功即已落盘；失败/不可用则标记，界面会在昵称末尾显示感叹号提示
+            this._setConfigDirty(!ok && this.getCurrentUser() !== '游客');
+        }).catch((e) => {
+            console.warn('写入本地配置文件失败:', e);
+            this._setConfigDirty(this.getCurrentUser() !== '游客');
+        });
+    },
+
+    // 立即落盘（关页/切后台兜底）：localStorage 必定同步写入，文件镜像也强制写一次
+    flushConfigNow() {
+        if (this._configFlushTimer) { clearTimeout(this._configFlushTimer); this._configFlushTimer = null; }
+        this._configFlushPending = false;
+        this._configDirtyAt = 0;
+        this._flushConfigToStorage(true);
+    },
+
+    // 安装落盘钩子（幂等）：页面隐藏/关闭前兜底写盘；其它标签页改了配置则刷新缓存
+    _installConfigFlushHooks() {
+        if (this._configFlushHooked) return;
+        this._configFlushHooked = true;
+        const self = this;
+        window.addEventListener('pagehide', function () { self.flushConfigNow(); });
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'hidden') self.flushConfigNow();
+        });
+        window.addEventListener('storage', function (ev) {
+            if (ev && ev.key && ev.key === self.getUserConfigKey()) self._invalidateConfigCache();
+        });
     },
 
     // ============================================
@@ -903,6 +1006,10 @@ const Storage = {
     // 返回 { ok, file, reason }：ok 表示缓存已写入，file 表示已落到 user/ 文件
     async flushUserConfig() {
         if (this._mirrorTimer) { clearTimeout(this._mirrorTimer); this._mirrorTimer = null; }
+        // 取消防抖中的后台落盘：本次手动保存会立即写完，避免随后再写一遍
+        if (this._configFlushTimer) { clearTimeout(this._configFlushTimer); this._configFlushTimer = null; }
+        this._configFlushPending = false;
+        this._configDirtyAt = 0;
         const key = this.getUserConfigKey();
         const config = this.getUserConfig();
         if (!key || !config) return { ok: false, file: false, reason: 'no-user' };
@@ -946,6 +1053,7 @@ const Storage = {
         config.updatedAt = new Date().toISOString(); // 导入即视为最新，重新载入后不会被旧文件回退
         delete config.version;
         localStorage.setItem(`wordMemory_user_json_${user}`, JSON.stringify(config));
+        this._invalidateConfigCache();
         this.initUserConfig(user); // 补齐后续新增字段的默认值
         const merged = this.getUserConfig();
         this._applyExtras(merged); // 回填收藏词单 / 授权码 / AI 配置等独立键
@@ -974,6 +1082,7 @@ const Storage = {
     _adoptFileConfig(name, config) {
         try {
             localStorage.setItem(`wordMemory_user_json_${name}`, JSON.stringify(config));
+            this._invalidateConfigCache();
             this._adoptFailed = false;
             this._loginLoadFailed = false; // 已成功读到真实配置：解除登录加载闸
             return true;
@@ -1433,6 +1542,7 @@ const Storage = {
             }
         }
         if (changedUsers) console.log(`✅ 场景类别迁移完成：已更新 ${changedUsers} 个用户配置`);
+        if (changedUsers) this._invalidateConfigCache();
         return changedUsers;
     },
 
@@ -1488,6 +1598,7 @@ const Storage = {
             }
         }
         if (changedUsers) console.log(`✅ 错误次数细分迁移完成：已更新 ${changedUsers} 个用户配置`);
+        if (changedUsers) this._invalidateConfigCache();
         return changedUsers;
     },
 
@@ -1759,8 +1870,10 @@ const Storage = {
     _siblingMemoryKeys(map, word, excludeKey) {
         const target = this._normWord(word);
         const out = [];
-        for (const [key, mem] of Object.entries(map)) {
+        for (const key in map) {
             if (key === excludeKey) continue;
+            if (!Object.prototype.hasOwnProperty.call(map, key)) continue;
+            const mem = map[key];
             const at = key.indexOf(':');
             if (at < 0) continue;
             // 词形可能改变大小写（如上传词单首字母大写），故按规范化词形比对
@@ -1785,10 +1898,18 @@ const Storage = {
         return best ? { ...best, history: best.history ? [...best.history] : [] } : null;
     },
 
-    /** 保存/更新单个单词的记忆状态（同词形在所有词单同步为同一份，避免重复练习） */
-    setWordMemory(bookId, word, memory) {
+    /** 保存/更新单个单词的记忆状态（同词形在所有词单同步为同一份，避免重复练习）
+     *  balanceNextDate=true 时按未来排期把到期日小幅摊开（动态均衡每日复习量） */
+    setWordMemory(bookId, word, memory, balanceNextDate) {
         const map = this.loadAllMemory();
         const key = `${bookId}:${word}`;
+        if (balanceNextDate && memory && memory.nextReviewDate) {
+            // 同一天学的词若都严格按 1/6/间隔日到期，会形成每天 200+ 与 <100 的波峰波谷；
+            // 在目标日附近挑一个排期更空的日期（只做小幅浮动），把复习自然摊到相邻几天。
+            // 复用下面已加载的 map，避免为均衡再解析一次整份用户配置。
+            const next = this._balancedReviewDate(memory.interval, map, this._normWord(word));
+            memory.nextReviewDate = next.toISOString();
+        }
         map[key] = memory;
         for (const it of this._siblingMemoryKeys(map, word, key)) {
             map[it.key] = {
@@ -1830,6 +1951,31 @@ const Storage = {
             if (!it.mem) continue;
             it.mem.blacklist = true;
             it.mem.nextReviewDate = null;
+        }
+        this.saveAllMemory(map);
+    },
+
+    /** 取消「太简单」标记：恢复该词在所有词单的学习资格（与 markWordTooEasy 镜像） */
+    unmarkWordTooEasy(bookId, word) {
+        const map = this.loadAllMemory();
+        const key = `${bookId}:${word}`;
+        const target = this._normWord(word);
+
+        // 各词单里的同一单词一并恢复（标记时是跨词单同步的，撤销也要同步）
+        const config = this.getUserConfig();
+        const books = (config && config.bookList && config.bookList.books) || [];
+        books.forEach(b => {
+            (b.words || []).forEach(w => {
+                if (!w || this._normWord(w.word) !== target) return;
+                const m = map[`${b.id}:${w.word}`];
+                if (m) m.blacklist = false;
+            });
+        });
+
+        const mem = map[key];
+        if (mem) mem.blacklist = false;
+        for (const it of this._siblingMemoryKeys(map, word, key)) {
+            if (it.mem) it.mem.blacklist = false;
         }
         this.saveAllMemory(map);
     },
@@ -1923,6 +2069,148 @@ const Storage = {
         mem.nextReviewDate = next.toISOString();
 
         return mem;
+    },
+
+    /** 统计指定日期区间内每个自然日的排期量（同词跨词单只算一次，跳过「太简单」与当前词） */
+    _reviewLoadByDay(day0, minOff, maxOff, map, excludeNorm) {
+        const counts = {};
+        const seen = new Set();
+        // 用 for-in 遍历键，避免每题都 Object.entries 生成大数组（记忆可达上万条）
+        for (const key in map) {
+            if (!Object.prototype.hasOwnProperty.call(map, key)) continue;
+            const m = map[key];
+            if (!m || m.blacklist || !m.nextReviewDate) continue;
+            const at = key.indexOf(':');
+            if (at < 0) continue;
+            const norm = this._normWord(key.slice(at + 1));
+            if (excludeNorm && norm === excludeNorm) continue;
+            if (seen.has(norm)) continue;
+            seen.add(norm);
+            const d = new Date(m.nextReviewDate);
+            const off = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - day0) / 86400000);
+            if (!isFinite(off) || off < minOff || off > maxOff) continue;
+            counts[off] = (counts[off] || 0) + 1;
+        }
+        return counts;
+    },
+
+    /**
+     * 给某个复习间隔挑一个「负载均衡」的到期日：
+     * 在 SM-2 目标日的前后小幅范围内，选排期最空的一天（同负载取最接近目标日的那天）。
+     * 间隔 1 天的首次复习只允许顺延 0~2 天、绝不提前；间隔越长允许的浮动越大（最多 7 天）。
+     * @param {number} interval 复习间隔（天）
+     * @param {object} [map] 已加载的 wordMemory（避免二次解析配置）
+     * @param {string} [excludeNorm] 当前词的规范化词形（统计时不把自己算进去）
+     */
+    _balancedReviewDate(interval, map, excludeNorm) {
+        const now = new Date();
+        const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const base = Math.max(1, Math.round(Number(interval) || 1));
+        const span = base <= 1 ? 2 : (base <= 3 ? 1 : Math.min(7, Math.max(2, Math.round(base * 0.2))));
+        // 提前补偿：间隔稍长的词允许比 SM-2 目标日早 1~3 天，用来填补前面较空的日子
+        const earlySpan = base <= 2 ? 0 : (base <= 6 ? 1 : (base <= 15 ? 2 : Math.min(3, Math.round(base * 0.1))));
+        const minOff = Math.max(1, base - earlySpan);
+        const maxOff = base + span;
+        const counts = this._reviewLoadByDay(day0, minOff, maxOff, map || this.loadAllMemory(), excludeNorm);
+        let best = base;
+        let bestCount = counts[base] || 0;
+        for (let off = minOff; off <= maxOff; off++) {
+            if (off === base) continue;
+            const c = counts[off] || 0;
+            if (c < bestCount || (c === bestCount && Math.abs(off - base) < Math.abs(best - base))) {
+                best = off;
+                bestCount = c;
+            }
+        }
+        const next = new Date(now.getTime());
+        next.setDate(next.getDate() + best);
+        return next;
+    },
+
+    /**
+     * 动态均衡每日复习量（界面每天调用一次）：
+     * 把近期明显过载的日子里的一部分词，按各自允许的浮动范围顺延到后面较空的日期。
+     * 只推迟、不提前；只改 nextReviewDate，不改 EF/间隔；单个词一次最多顺延几天。
+     * @returns {number} 本次顺延的词数（用于调试/提示）
+     */
+    rebalanceReviewSchedule() {
+        const HORIZON = 21; // 只看未来三周，更远的排期保持不动
+        const DAY = 86400000;
+        const map = this.loadAllMemory();
+        const now = new Date();
+        const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+        // 同词跨词单共享记忆：按规范化词聚合，移动时所有副本一起改
+        const groups = new Map();
+        for (const [key, mem] of Object.entries(map)) {
+            if (!mem || mem.blacklist || !mem.nextReviewDate) continue;
+            const at = key.indexOf(':');
+            if (at < 0) continue;
+            const norm = this._normWord(key.slice(at + 1));
+            const d = new Date(mem.nextReviewDate);
+            const raw = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - day0) / DAY);
+            if (!isFinite(raw) || raw >= HORIZON) continue;
+            const day = Math.max(0, raw); // 逾期词视为今天到期，同样参与均衡
+            const g = groups.get(norm);
+            if (g) g.keys.push(key);
+            else groups.set(norm, { keys: [key], day, interval: mem.interval || 1, last: mem.lastReviewDate || null });
+        }
+        if (groups.size < 30) return 0; // 词量太小无需均衡
+
+        const counts = new Array(HORIZON).fill(0);
+        groups.forEach(g => { counts[g.day]++; });
+        const target = Math.max(8, Math.ceil(groups.size / HORIZON));
+        const high = Math.max(target * 1.2, target + 4); // 超过这个量才算过载日
+
+        let moved = 0;
+        const maxMoves = Math.max(20, Math.round(groups.size * 0.25)); // 单次最多动 25%，避免大改
+        const dayOrder = counts.map((c, i) => ({ i, c })).filter(x => x.c > high).sort((a, b) => b.c - a.c);
+        for (const { i } of dayOrder) {
+            if (moved >= maxMoves) break;
+            const pool = Array.from(groups.values()).filter(g => g.day === i);
+            // 间隔长的词对几天浮动更宽容，优先挪它们
+            pool.sort((a, b) => (b.interval || 1) - (a.interval || 1));
+            for (const g of pool) {
+                if (moved >= maxMoves) break;
+                if (counts[i] <= high) break;
+                const span = (g.interval <= 1) ? 2 : (g.interval <= 3 ? 1 : Math.min(7, Math.max(2, Math.round(g.interval * 0.2))));
+                const earlySpan = (g.interval <= 2) ? 0 : (g.interval <= 6 ? 1 : (g.interval <= 15 ? 2 : Math.min(3, Math.round(g.interval * 0.1))));
+                // 允许「提前补偿」到前面较空的日子（不早于明天），也允许顺延到后面。
+                // 累计偏移以「上次复习日 + 间隔」为原始目标：提前/顺延都不超过各自的浮动上限，
+                // 避免同一天被反复多次挪动、越拖越偏。
+                let minDay = Math.max(1, i - earlySpan);
+                let maxDay = Math.min(HORIZON - 1, i + span);
+                if (g.last) {
+                    const ld = new Date(g.last);
+                    const orig = new Date(ld.getFullYear(), ld.getMonth(), ld.getDate());
+                    orig.setDate(orig.getDate() + (g.interval || 1));
+                    const origDay = Math.round((orig - day0) / DAY);
+                    maxDay = Math.min(maxDay, span + Math.max(0, origDay));
+                    minDay = Math.max(minDay, Math.max(1, origDay - earlySpan));
+                }
+                let best = -1;
+                for (let off = minDay; off <= maxDay; off++) {
+                    if (off === i) continue;
+                    if (counts[off] >= counts[i]) continue; // 只有更空的日期才搬
+                    if (best < 0 || counts[off] < counts[best] || (counts[off] === counts[best] && Math.abs(off - i) < Math.abs(best - i))) best = off;
+                }
+                if (best < 0) continue;
+                const shift = best - g.day;
+                g.keys.forEach(key => {
+                    const m = map[key];
+                    if (!m || !m.nextReviewDate) return;
+                    const nd = new Date(m.nextReviewDate);
+                    nd.setDate(nd.getDate() + shift);
+                    m.nextReviewDate = nd.toISOString();
+                });
+                counts[g.day]--;
+                counts[best]++;
+                g.day = best;
+                moved++;
+            }
+        }
+        if (moved > 0) this.saveAllMemory(map);
+        return moved;
     },
 
     /**

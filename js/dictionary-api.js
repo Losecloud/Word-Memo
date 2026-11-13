@@ -359,10 +359,16 @@ const DictionaryAPI = {
     getDistractors(correctWord, allWords, count = 3) {
         const distractors = [];
         
-        // 从所有其他单词中随机选择干扰项（跳过本身没有有效释义的单词，避免出现空选项）
+        // 从所有其他单词中随机选择干扰项（跳过本身没有有效释义的单词，避免出现空选项）。
+        // 选项释义必须是中文（可含英文）：纯英文的词典交叉引用（vt.=cosmeticize）不能当选项；
+        // 与正确词同词族的屈折/派生变体（cosmetics / cosmetic / cosmeticize）也不算独立干扰项。
+        const zhRe = /[\u4e00-\u9fff]/;
         const candidates = allWords.filter(w => w.word !== correctWord.word &&
             w.definitions && w.definitions[0] &&
-            String(w.definitions[0].meaning || '').trim() !== '');
+            String(w.definitions[0].meaning || '').trim() !== '' &&
+            zhRe.test(String(w.definitions[0].meaning || '')) &&
+            !/[=＝]/.test(String(w.definitions[0].meaning || '')) &&
+            !this.isSameWordFamily(correctWord.word, w.word));
         const shuffled = this.shuffleArray([...candidates]);
         
         for (let i = 0; i < Math.min(count, shuffled.length); i++) {
@@ -383,6 +389,30 @@ const DictionaryAPI = {
         }
         
         return distractors;
+    },
+
+    // 判断两个英文词是否同一词族（屈折/派生变体），避免同根词互相做干扰项
+    isSameWordFamily(a, b) {
+        const norm = (s) => String(s == null ? '' : s).toLowerCase().replace(/[^a-z]/g, '');
+        const na = norm(a), nb = norm(b);
+        if (!na || !nb) return false;
+        if (na === nb) return true;
+        const suffixes = ['ization', 'isation', 'izing', 'ising', 'ized', 'ised', 'ize', 'ise',
+            'ation', 'ition', 'tion', 'sion', 'ment', 'ness', 'ical', 'able', 'ible', 'ous',
+            'ful', 'less', 'ing', 'ers', 'er', 'est', 'ed', 'es', 'ly', 'al', 'ic', 'ive',
+            'ity', 'ty', 'y', 's'];
+        const stem = (w) => {
+            for (const s of suffixes) {
+                if (w.length - s.length >= 4 && w.endsWith(s)) return w.slice(0, -s.length);
+            }
+            return w;
+        };
+        const sa = stem(na), sb = stem(nb);
+        if (sa.length >= 4 && sa === sb) return true;
+        let cp = 0;
+        const lim = Math.min(sa.length, sb.length);
+        while (cp < lim && sa[cp] === sb[cp]) cp++;
+        return cp >= 6 && (sa.length - cp) <= 3 && (sb.length - cp) <= 3;
     },
 
     // 随机打乱数组

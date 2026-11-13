@@ -1859,9 +1859,12 @@
                                 </div>
                                 <!-- 单词快捷操作：太简单（不再复习）/ 收藏 -->
                                 <div class="word-options">
-                                    <button class="btn-word-option" id="tooEasyBtn1" title="太简单，不再复习该词">
-                                        <i class="fi-rr-ban"></i><span>不再学习</span>
-                                    </button>
+                                    <div class="fav-target-wrap book-target-wrap" data-book-target="1">
+                                        <button class="btn-word-option fav-target-btn" id="tooEasyBtn1" title="默认当前词单不再学习，滚轮可移到其他词单">
+                                            <i class="fi-rr-ban"></i><span>不再学习</span>
+                                        </button>
+                                        <div class="fav-target-menu"></div>
+                                    </div>
                                     <div class="fav-target-wrap">
                                         <button class="btn-word-option fav-target-btn" id="favoriteBtn1" title="收藏该词">
                                             <i class="favorite-icon fi-rr-star favorite-gray"></i><span>收藏该词</span>
@@ -1934,9 +1937,12 @@
                             </div>
                             <!-- 单词快捷操作：不再学习（太简单）/ 收藏该词（从题干区移到底部，与拼写区分开） -->
                             <div class="word-options spell-card-options">
-                                <button class="btn-word-option" id="tooEasyBtn2" title="太简单，不再复习该词">
-                                    <i class="fi-rr-ban"></i><span>不再学习</span>
-                                </button>
+                                <div class="fav-target-wrap book-target-wrap" data-book-target="1">
+                                    <button class="btn-word-option fav-target-btn" id="tooEasyBtn2" title="默认当前词单不再学习，滚轮可移到其他词单">
+                                        <i class="fi-rr-ban"></i><span>不再学习</span>
+                                    </button>
+                                    <div class="fav-target-menu"></div>
+                                </div>
                                 <div class="fav-target-wrap">
                                     <button class="btn-word-option fav-target-btn" id="favoriteBtn2" title="收藏该词">
                                         <i class="favorite-icon fi-rr-star favorite-gray"></i><span>收藏该词</span>
@@ -1967,9 +1973,12 @@
                                 </div>
                                 <!-- 单词快捷操作：太简单（不再复习）/ 收藏 -->
                                 <div class="word-options">
-                                    <button class="btn-word-option" id="tooEasyBtn3" title="太简单，不再复习该词">
-                                        <i class="fi-rr-ban"></i><span>不再学习</span>
-                                    </button>
+                                    <div class="fav-target-wrap book-target-wrap" data-book-target="1">
+                                        <button class="btn-word-option fav-target-btn" id="tooEasyBtn3" title="默认当前词单不再学习，滚轮可移到其他词单">
+                                            <i class="fi-rr-ban"></i><span>不再学习</span>
+                                        </button>
+                                        <div class="fav-target-menu"></div>
+                                    </div>
                                     <div class="fav-target-wrap">
                                         <button class="btn-word-option fav-target-btn" id="favoriteBtn3" title="收藏该词">
                                             <i class="favorite-icon fi-rr-star favorite-gray"></i><span>收藏该词</span>
@@ -2003,6 +2012,32 @@
                                 <button class="btn-secondary" id="notRememberBtn">不记得
                                     <span class="hotkey-hint" id="notRememberHotkey"></span>
                                 </button>
+                            </div>
+                        </div>
+
+                        <!-- 模式3 Pro：记得么「一目十行」快速筛词（长按记得么 Pro 激活后进入） -->
+                        <div class="mode-remember-pro hidden" id="modeRememberPro">
+                            <!-- 单词小卡网格：默认只显示单词（长词也整词单行显示），点击后在预留留白区显示释义（不改变卡高） -->
+                            <div class="rmpro-grid" id="rmproGrid"></div>
+                            <!-- 底部区：不熟悉词汇总 + 翻页，始终贴在练习卡底部，不随网格高度浮动 -->
+                            <div class="rmpro-bottom">
+                                <!-- 不熟悉词列表：固定高度占位，长按标记后就地显示，不撑高卡片 -->
+                                <div class="rmpro-unknown" id="rmproUnknown">
+                                    <div class="rmpro-unknown-head">
+                                        <i class="fi-sr-exclamation"></i>不熟悉
+                                        <span class="rmpro-unknown-count" id="rmproUnknownCount">0</span>
+                                    </div>
+                                    <div class="rmpro-unknown-list" id="rmproUnknownList"></div>
+                                </div>
+                                <div class="rmpro-foot">
+                                    <button type="button" class="btn-secondary rmpro-nav-btn" id="rmproPrevBtn">
+                                        <i class="fi-rr-angle-left"></i>上一页
+                                    </button>
+                                    <span class="rmpro-page-info" id="rmproPageInfo">1 / 1</span>
+                                    <button type="button" class="btn-primary rmpro-nav-btn" id="rmproNextBtn">
+                                        下一页<i class="fi-rr-angle-right"></i>
+                                    </button>
+                                </div>
                             </div>
                         </div>
 
@@ -4352,7 +4387,13 @@
                             <span class="btn-pro-corner" id="selectProBadge">PRO</span>
                         </button>
                         <button class="switch-btn" data-mode="spellOnly">看释义拼单词</button>
-                        <button class="switch-btn" data-mode="rememberOnly">记得么</button>
+                        <button class="switch-btn pro-holdable" data-mode="rememberOnly" id="rememberOnlyBtn">
+                            <span class="btn-label">记得么</span>
+                            <!-- 悬停浮现提示：长按切换 Pro 版（一目十行快速筛词） -->
+                            <span class="btn-pro-hint"><i class="fi-rr-refresh"></i>切换Pro模式</span>
+                            <span class="btn-pro-fill" aria-hidden="true"></span>
+                            <span class="btn-pro-corner" id="rememberProBadge">PRO</span>
+                        </button>
                     </div>
                 </div>
                 <div class="setting-group">
@@ -5298,13 +5339,18 @@
                         <span class="btn-pro-corner" id="switchSelectProBadge">PRO</span>
                     </button>
                     <button class="switch-btn" data-mode="spellOnly" type="button">看释义拼单词</button>
-                    <button class="switch-btn" data-mode="rememberOnly" type="button">记得么</button>
+                    <button class="switch-btn pro-holdable" data-mode="rememberOnly" id="switchRememberBtn" type="button">
+                        <span class="btn-label">记得么</span>
+                        <span class="btn-pro-hint"><i class="fi-rr-refresh"></i>切换Pro模式</span>
+                        <span class="btn-pro-fill" aria-hidden="true"></span>
+                        <span class="btn-pro-corner" id="switchRememberProBadge">PRO</span>
+                    </button>
                 </div>
                 <!-- 各模式巩固效果提示：与上方按钮列一一对齐 -->
                 <div class="mode-hint-row">
                     <div class="mode-hint" id="switchSelectHint">基础提升</div>
                     <div class="mode-hint">巩固听力 &amp; 写作</div>
-                    <div class="mode-hint">加强阅读 · 单词印象</div>
+                    <div class="mode-hint" id="switchRememberHint">加强阅读 · 单词印象</div>
                 </div>
             </div>
             <div class="modal-footer">
@@ -6277,6 +6323,26 @@
         let listNoteWord = ''; // 当前清单页笔记对应的词（小写）
         let listNoteDisp = ''; // 展示用词形
         let listNoteTimer = 0;
+        // 精准整词匹配：命中片段前后不能紧邻字母/数字（避免 slum 命中 slump）
+        function wordHitPositions(text, kw) {
+            const lc = String(text == null ? '' : text).toLowerCase();
+            const k = String(kw == null ? '' : kw).toLowerCase();
+            const out = [];
+            if (!k) return out;
+            let pos = lc.indexOf(k);
+            while (pos >= 0) {
+                const end = pos + k.length;
+                const before = pos > 0 ? lc.charAt(pos - 1) : '';
+                const after = end < lc.length ? lc.charAt(end) : '';
+                if (!/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after)) {
+                    out.push(pos);
+                    pos = lc.indexOf(k, end);
+                } else {
+                    pos = lc.indexOf(k, pos + 1);
+                }
+            }
+            return out;
+        }
         // 其他单词笔记：找出笔记全文包含当前词的其他词条（匹配度=关键词出现次数，同分按最近编辑倒序，最多显示 3 条）
         function relatedNotesFor(word) {
             const kw = String(word == null ? '' : word).toLowerCase().trim();
@@ -6289,9 +6355,7 @@
                 const v = notes[k];
                 const text = typeof v === 'string' ? v : String((v && v.text) || '');
                 if (!text.trim()) return;
-                const lc = text.toLowerCase();
-                let score = 0, pos = lc.indexOf(kw);
-                while (pos >= 0) { score++; pos = lc.indexOf(kw, pos + kw.length); }
+                const score = wordHitPositions(text, kw).length;
                 if (!score) return;
                 out.push({
                     disp: String(k || '').trim(),
@@ -6320,7 +6384,22 @@
                 h.textContent = '其他笔记 [ ' + it.disp + ' ]：';
                 const t = document.createElement('div');
                 t.className = 'word-note-related-text';
-                t.textContent = it.text;
+                // 笔记正文中高亮匹配到的当前词（精准整词，不区分大小写，保留原文大小写）
+                const hits = wordHitPositions(it.text, word);
+                if (hits.length) {
+                    const kwLen = String(word == null ? '' : word).trim().length;
+                    let last = 0;
+                    hits.forEach(function (pos) {
+                        if (pos > last) t.appendChild(document.createTextNode(it.text.slice(last, pos)));
+                        const b = document.createElement('strong');
+                        b.textContent = it.text.slice(pos, pos + kwLen);
+                        t.appendChild(b);
+                        last = pos + kwLen;
+                    });
+                    if (last < it.text.length) t.appendChild(document.createTextNode(it.text.slice(last)));
+                } else {
+                    t.textContent = it.text;
+                }
                 item.appendChild(h);
                 item.appendChild(t);
                 listRelatedEl.appendChild(item);

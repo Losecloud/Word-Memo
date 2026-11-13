@@ -268,6 +268,11 @@ const EDGE_VOICES = [
 const EDGE_TTS_GATEWAY = 'http://127.0.0.1:8890';
 // 「看单词选释义」长按激活 Pro 的时长：JS 计时与 CSS 扫入动画共用此常量（通过 --pro-hold-ms 注入）
 const PRO_HOLD_MS = 1000;
+// 记得么 Pro 单词小卡：左键长按标记「不熟」的时长（JS 计时与 CSS 读条动画共用此常量）
+const RMPRO_HOLD_MS = 550;
+// 轻点/短按阈值：按住超过此时长才进入长按着色与读条反馈，
+// 保证单击查看释义时卡片不会闪一下颜色（读条时长相应扣减，长按总时长不变）
+const RMPRO_TAP_MS = 200;
 
 // ============================================
 // 「校阅淡纹」引擎
@@ -629,6 +634,9 @@ class WordMemoryApp {
         this.currentMode = 'select'; // select 或 spell
         this._proOptionToken = 0; // 「看单词选释义」Pro 版异步取干扰项池的令牌（防止迟到结果覆盖新题）
         this._proWarned = false; // Pro 因基础词典不可用而降级，本次会话只提示一次
+        this._proBrowse = null; // 「记得么 Pro · 一目十行」浏览态（{ src, words, page, pageSize, unknown, revealed }）
+        this._proFocusRef = null; // 已进入「重点攻克」的 sessionWords 引用（用于区分浏览阶段与传统练习）
+        this._proAutoAnswered = false; // 重点攻克的词进入即自动判为「不知道」，用于跳过每题计时启动
         this.sessionWords = [];
         this.sessionResults = {
             correct: 0,
@@ -671,6 +679,12 @@ class WordMemoryApp {
         this._wordSylTimer = null; // 看词选义/记得么点击单词时「音节拆分」淡入淡出的定时器
         this._switchFillEl = null; // 顶部进度条上的「切换进度」填充元素（自动切换倒计时可视化）
         this._inputLockUntil = 0; // 快速切题（自动切换未到，用户再点正确答案）后的防误触缓冲截止时间戳
+        this._wordShownAt = 0; // 当前题渲染时刻（防重复切题：新词尚未作答就被再次推进）
+        this._tooEasyCache = null; // 当前会话「太简单」黑名单缓存（按 sessionWords 幂等加载）
+        this._tooEasyCacheRef = null; // 缓存对应的 sessionWords 引用
+        this._tooEasyRestoreMode = false; // 当前词是否已被标记「不再学习」（按钮显示「恢复学习」）
+        this._spellSubmittedIdx = null; // 拼写模式本题已提交的题号（自动提交重复触发时不再二次切题）
+        this._spellPronToken = 0; // 拼写发音回调令牌：切题/新题时递增，作废上一题的 onEnd 回调
         // ===== 暂停/继续相关状态 =====
         this._answerTimerTotal = null;        // 本题倒计时总秒数
         this._autoNextDeadline = null;        // 自动切题到期时刻
@@ -689,6 +703,7 @@ class WordMemoryApp {
         this.categoryFilterDisplayLevel = 0; // 场景类别筛选显示层级：0=完整路径，1=一级，2=二级，3=三级
         this.cefrData = null; // CEFR词汇数据
         this.sessionStartIndex = 0; // 本次学习开始的索引
+        this._sessionWindowEnd = undefined; // 本次学习窗口在顺序表中的结束下标（记得么 Pro 浏览结束按此推书签）
         this.sessionStatsRecorded = {
             correct: 0,
             wrong: 0,
@@ -2327,6 +2342,16 @@ class WordMemoryApp {
         document.getElementById('switchModeBtn').addEventListener('click', () => {
             this.showNextRoundModePicker();
         });
+        // 「记得么 Pro · 一目十行」翻页/攻克：浏览页提供自己的导航按钮，不走 nextWord
+        const rmproPrevBtn = document.getElementById('rmproPrevBtn');
+        if (rmproPrevBtn) rmproPrevBtn.addEventListener('click', () => this._rmProPrevPage());
+        const rmproNextBtn = document.getElementById('rmproNextBtn');
+        if (rmproNextBtn) rmproNextBtn.addEventListener('click', () => this._rmProNextPage());
+        // 视口尺寸变化：Pro 浏览页按新空间重算每页词数（小窗打开后放大窗口可自动扩充）
+        if (!this._rmproResizeBound) {
+            this._rmproResizeBound = true;
+            window.addEventListener('resize', () => this._scheduleRmProRelayout());
+        }
         // 模式栏：与设置弹窗「学习模式」完全同一套交互（多选 + 至少保留一种 + 长按切换 Pro）
         document.querySelectorAll('#switchModeOptions .switch-btn').forEach(btn => {
             this.bindModeButton(btn, 'switchModeOptions');
@@ -2505,19 +2530,21 @@ class WordMemoryApp {
 
         // 收藏按钮悬浮切换收藏词单（滚轮循环切换，不缓存）
         this.initFavoriteTargetHover();
+        // 「不再学习」按钮悬浮切换词单（默认当前词单，滚轮切到其他词单则移词过去）
+        this.initBookTargetHover();
 
-        // 学习模式中的「太简单」按钮（标记后不再复习）
+        // 学习模式中的「不再学习」按钮（默认当前词单标记，悬浮选中其他词单则移词）
         document.getElementById('tooEasyBtn1').addEventListener('click', () => {
-            this.markWordTooEasy();
+            this.handleTooEasyClick();
         });
 
         // 拼写模式的「不再学习」为仅图标按钮，与模式1/3 同一逻辑
         document.getElementById('tooEasyBtn2').addEventListener('click', () => {
-            this.markWordTooEasy();
+            this.handleTooEasyClick();
         });
 
         document.getElementById('tooEasyBtn3').addEventListener('click', () => {
-            this.markWordTooEasy();
+            this.handleTooEasyClick();
         });
 
         // AI工坊相关事件
@@ -6654,6 +6681,7 @@ class WordMemoryApp {
         this.hintUsedForWords = []; // 重置提示使用记录
         this.spellHint = []; // 重置拼写提示记录
         this.startTime = Date.now();
+        this._sessionWindowEnd = undefined; // 编辑器练习无顺序表窗口，不推进书签
         this._answerRecords = []; // 重置本轮每词耗时记录（结算页散点图）
 
         // 切换到学习界面
@@ -6670,6 +6698,8 @@ class WordMemoryApp {
 
     // 显示当前单词
     showWord() {
+        // 从「上一题」返回查看时，即使该词已被「不再学习」也要停留展示（便于撤销误点）
+        const viewingLastWord = !!this._viewingLastWord;
         // 新题展示前，先清掉上一题/上一会话遗留的切换定时器：
         // 旧 autoNext / 记得么倒计时 / 拼写发音回调若在新题出现后触发，
         // 会把刚显示的单词瞬间切走（表现为「闪一下就跳过」、进度段空白、上一题记为未答对）
@@ -6696,6 +6726,23 @@ class WordMemoryApp {
         }
 
         const word = this.sessionWords[this.currentWordIndex];
+
+        // 已被「不再学习」的词在正常轮转中直接跳过：不渲染卡片（避免闪一下），
+        // 后续重复副本也不会再出现在本轮。从「上一题」返回查看时例外，保留展示以便撤销误点。
+        if (!viewingLastWord && this._isWordTooEasy(word)) {
+            const mi = this._curMasterIndex();
+            if (mi >= 0 && this._roundStatus && mi < this._roundStatus.length) {
+                if (!this._tooEasyExcluded) this._tooEasyExcluded = new Set();
+                this._tooEasyExcluded.add(mi);
+                this._roundStatus[mi] = 'excluded';
+            }
+            this._viewingLastWord = false; // 例外只作用于这次返回的词，跳过时不能带到下一词
+            this.currentWordIndex++;
+            this.showWord();
+            return;
+        }
+        // 记录本题渲染时刻：供 nextWord 的防重复切题判断（新词刚出现就被上层回调再次推进）
+        this._wordShownAt = Date.now();
 
         // 切题：复位上一题可能遗留的释义/例句就地编辑态
         this._resetLabelEditors();
@@ -6737,6 +6784,28 @@ class WordMemoryApp {
             mode = this.decideMode();
         }
         this.currentMode = mode;
+        // 记录每个主列表词「首次练习」用的模式：复习轮首次拼对时据此判断正式轮是否拼写疏忽
+        try {
+            const modeMi = this._curMasterIndex();
+            if (modeMi >= 0 && this._roundWordModes && this._roundWordModes[modeMi] === undefined) {
+                this._roundWordModes[modeMi] = mode;
+            }
+        } catch (e) { /* 忽略 */ }
+
+        // 「记得么」Pro · 一目十行：会话开头（正式轮第 1 词、非复习轮）先进入整页浏览筛选；
+        // 浏览结束后由 _startRmProFocus() 用不熟词切回传统的一页一词练习（_proFocusRef 标记）。
+        // 只要本轮模式包含「记得么」且 Pro 开启即生效，不依赖本词随机抽到的模式
+        if (this.isRememberProModeOn() && !this.isReviewMode && !this._isReviewRound && !this._isRetryMode
+            && this.currentWordIndex === 0
+            && this._proFocusRef !== this.sessionWords
+            && this.getActiveModes().indexOf('remember') !== -1) {
+            this.currentMode = 'remember';
+            this._showRememberProBoard();
+            return;
+        }
+        // 离开 Pro 浏览页：隐去网格容器，避免残留
+        const rmProBoard = document.getElementById('modeRememberPro');
+        if (rmProBoard) rmProBoard.classList.add('hidden');
 
         if (mode === 'select') {
             this.showSelectMode(word);
@@ -6751,6 +6820,9 @@ class WordMemoryApp {
 
         // 更新所属词书标签（原收藏按钮的位置）
         this.updateWordBookInfo(word);
+
+        // 当前词已被标记「不再学习」时，按钮显示「恢复学习」（从上一题返回也可撤销误点）
+        this.updateTooEasyButtonState(word);
 
         // 自动播放发音（拼写模式除外：先让用户按语义主动拼写，作答后再验证发音）
         if (this.settings.autoSound && this.currentMode !== 'spell') {
@@ -6780,7 +6852,9 @@ class WordMemoryApp {
     }
 
     // 启动每题计时（如果已设置）
-    this._startAnswerTimer();
+    // Pro 重点攻克里已自动判为「不知道」的词不再启动倒计时（否则会为一个已作答的词计时）
+    if (!this._proAutoAnswered) this._startAnswerTimer();
+    this._proAutoAnswered = false;
 
     // 新题渲染完成：以「此刻」为起点锁住作答区（与手动快速切题同一套缓冲）。
     // 锚点必须是「渲染完成」而非点击切题/异步取数开始——后者会把渲染耗时（尤其
@@ -6928,6 +7002,9 @@ class WordMemoryApp {
     // 清理「上一题 / 上一会话」遗留的自动切换定时器（含拼写作答后的发音回调）。
     // 新题出现时若不清掉，旧定时器到点会直接把新词切走，看起来就是「闪现即跳过」
     _clearPendingTransitionTimers() {
+        // 作废上一题发音的 onEnd 回调：定时器能清，音频播完的回调清不掉，
+        // 若它在新题出现后才回来触发 done，会直接把新词切走（闪现即跳过）
+        this._spellPronToken = (this._spellPronToken || 0) + 1;
         if (this.autoNextTimer) {
             clearTimeout(this.autoNextTimer);
             this.autoNextTimer = null;
@@ -7248,6 +7325,8 @@ class WordMemoryApp {
                     const haveWord = new Set(pool.map(p => p.word));
                     const extra = DictionaryAPI.getDistractors(word, allWords, needCount * 2)
                         .filter(d => d && d.meaning
+                            && /[\u4e00-\u9fff]/.test(String(d.meaning))  // 只接受含中文的释义
+                            && !/[=＝]/.test(String(d.meaning))
                             && !haveMeaning.has(d.meaning)
                             && !(d.word && haveWord.has(String(d.word).trim().toLowerCase())));
                     pool = pool.concat(extra.slice(0, needCount - pool.length));
@@ -7453,7 +7532,13 @@ class WordMemoryApp {
             const lw = w ? String(w).trim().toLowerCase() : '';
             const m = String(meaning || '').trim();
             if (pool.length >= count || !m) return;
+            // 选项释义必须是中文（可含英文），纯英文/符号释义（如 vt.=cosmeticize）不能做干扰项
+            if (!/[\u4e00-\u9fff]/.test(m)) return;
+            // 词典交叉引用（vt.=cosmeticize / adj.=seismal）与目标词实际相同，不算独立释义
+            if (/[=＝]/.test(m)) return;
             if ((lw && seenWords.has(lw)) || seenMeanings.has(m)) return;
+            // 同一词族的屈折/派生变体（cosmetics / cosmetic / cosmeticize）不相互做干扰项
+            if (lw && this._isSameWordFamily(targetLower, lw)) return;
             // 词典已标注的英美同词关系（释义里的「=xxx」）优先命中
             if (lw && usUkCrossRefWords(m).has(targetLower)) return;
             if (lw && targetRefWords.has(lw)) return;
@@ -7490,6 +7575,33 @@ class WordMemoryApp {
         // 候选不足（短词/生僻词）：如实返回（可能为空或不足 count），
         // 由调用方用普通干扰项补齐剩余名额——仅「基础词典读不到」才返回 null
         return pool;
+    }
+
+    // 判断两个英文词是否属于同一词族（屈折/派生变体），用于避免 cosmetics / cosmetic /
+    // cosmeticize 这类「换词性/后缀」的同一词互相做干扰项
+    _isSameWordFamily(a, b) {
+        const norm = (s) => String(s == null ? '' : s).toLowerCase().replace(/[^a-z]/g, '');
+        const na = norm(a), nb = norm(b);
+        if (!na || !nb) return false;
+        if (na === nb) return true;
+        // 常见屈折/派生后缀（长后缀优先，避免 -ation 被 -tion 截断）
+        const suffixes = ['ization', 'isation', 'izing', 'ising', 'ized', 'ised', 'ize', 'ise',
+            'ation', 'ition', 'tion', 'sion', 'ment', 'ness', 'ical', 'able', 'ible', 'ous',
+            'ful', 'less', 'ing', 'ers', 'er', 'est', 'ed', 'es', 'ly', 'al', 'ic', 'ive',
+            'ity', 'ty', 'y', 's'];
+        const stem = (w) => {
+            for (const s of suffixes) {
+                if (w.length - s.length >= 4 && w.endsWith(s)) return w.slice(0, -s.length);
+            }
+            return w;
+        };
+        const sa = stem(na), sb = stem(nb);
+        if (sa.length >= 4 && sa === sb) return true;
+        // 去掉词缀后仍有很长的公共前缀、两端剩余都只是短词缀（cosmetic / cosmetics 等）
+        let cp = 0;
+        const lim = Math.min(sa.length, sb.length);
+        while (cp < lim && sa[cp] === sb[cp]) cp++;
+        return cp >= 6 && (sa.length - cp) <= 3 && (sb.length - cp) <= 3;
     }
 
     // 把一条释义拆成用于「释义近似度」比对的词元：按标点/空格切分，去掉词性前缀，
@@ -8506,16 +8618,18 @@ ${example ? `- 例句：${example}` : ''}
         if (isCorrect) {
             const correctIdx = this.currentWordIndex;
             const isFirstCorrect = !this.wordFirstResults[correctIdx];
+            // 已判错（答错/不知道）后再次点对：仍保留「不知道」可点，
+            // 让用户能主动改判为「不知道」（不熟悉而非蒙对）；首次答对则用于反悔窗口改判
+            const wasJudged = !!this.wordFirstResults[correctIdx];
             // 答对了：其余选项禁用，仅「正确答案」保留可点——再点一次即可立即切下一题
             // （见方法开头的快速切题分支）。未开启自动切换时无需等待窗口，仍全部禁用。
-            // 「不知道」在首次答对后保留可点：蒙对时可在反悔窗口内改判（见 _revertPendingCorrect）
             buttons.forEach(btn => {
                 // 使用dataset.option准确匹配，避免textContent的换行符问题
                 const btnOption = btn.dataset.option;
                 if (btnOption === correct) {
                     btn.classList.add('correct');
                     btn.disabled = !this.settings.autoNext;
-                } else if (btnOption === '不知道' && isFirstCorrect) {
+                } else if (btnOption === '不知道' && (isFirstCorrect || wasJudged)) {
                     btn.disabled = false;
                 } else {
                     btn.disabled = true;
@@ -8617,6 +8731,61 @@ ${example ? `- 例句：${example}` : ''}
             if (pendingUndo && pendingUndo.idx === this.currentWordIndex && !pendingUndo.committed) {
                 this._revertPendingCorrect(pendingUndo, correct);
             }
+
+            // 已判过（答错/不知道）后再次点对、又点「不知道」：用户只是想重申「我不熟」。
+            // 不再重播正确答案动画，但要把最终判定、进度段颜色、例句关键词高亮统一切回「不知道」，
+            // 并收回答对后已排上的自动切题
+            const judgedIdx = this.currentWordIndex;
+            if (this.wordFirstResults[judgedIdx] && this.wordResults[judgedIdx] === 'correct') {
+                this.wordResults[judgedIdx] = 'unknown';
+                // 最终判定改为「不知道」：本轮统计与切题进度条都按 unknown 着色。
+                // 否则切题重绘仍按首答（正确=绿 / 错误=红），与黄色例句不一致
+                const prevFirst = this.wordFirstResults[judgedIdx];
+                if (prevFirst && prevFirst !== 'unknown') {
+                    if (prevFirst === 'correct') this.sessionResults.correct = Math.max(0, this.sessionResults.correct - 1);
+                    else if (prevFirst === 'wrong') this.sessionResults.wrong = Math.max(0, this.sessionResults.wrong - 1);
+                    this.wordFirstResults[judgedIdx] = 'unknown';
+                    this.sessionResults.unknown++;
+                }
+                buttons.forEach(btn => {
+                    if (btn.dataset.option === correct) {
+                        btn.classList.remove('correct');
+                        btn.classList.add('correct-unknown');
+                        btn.disabled = false;
+                    } else {
+                        btn.disabled = true;
+                    }
+                });
+                // 例句按「不知道」重新渲染：容器背景与关键词高亮（绿/红 → 黄）一起切换
+                this.showExampleOnWrongAnswer('unknown');
+                // 撤掉答对时才挂出的选项编辑入口，避免黄色「不知道」态仍残留编辑按钮
+                this._removeOptionEditControl();
+                // 当前进度段立即转黄，切题重绘时也会按 unknown 保持黄色
+                this._updateCurrentSegmentUnknown();
+                // 重放一次中性色反馈动画，覆盖此前答对留下的绿色光晕
+                this.playAnimation('neutral');
+                if (this.autoNextTimer) {
+                    clearTimeout(this.autoNextTimer);
+                    this.autoNextTimer = null;
+                }
+                this._autoNextDeadline = null;
+                this._clearSwitchCountdown();
+                // 「不知道」按钮转为「如何记忆？」
+                const unknownBtnNow = Array.from(buttons).find(btn => btn.dataset.option === '不知道');
+                if (unknownBtnNow && !unknownBtnNow.dataset.memoryAidMode) {
+                    const optionContent = unknownBtnNow.querySelector('.option-content');
+                    const optionText = optionContent && optionContent.querySelector('.option-text');
+                    if (optionText) {
+                        optionText.textContent = '如何记忆？';
+                        unknownBtnNow.dataset.option = '如何记忆？';
+                        unknownBtnNow.dataset.memoryAidMode = 'true';
+                        unknownBtnNow.classList.add('memory-aid-btn');
+                        unknownBtnNow.disabled = false;
+                    }
+                }
+                document.getElementById('nextBtn').disabled = true;
+                return;
+            }
             // 不知道，显示正确答案但不禁用所有按钮
             buttons.forEach(btn => {
                 const btnOption = btn.dataset.option;
@@ -8686,9 +8855,12 @@ ${example ? `- 例句：${example}` : ''}
             // 右侧栏词典详情：postMessage，本身极轻；重练路径同样会执行且不卡顿，故不参与延后
             this.pushCurrentWordDetailToSidebar(unknownWord);
 
-            // 动画/音效立刻播放：与「记得/答对」同一起播时机，不被统计重活延迟
-            this.playAnimation('neutral');
-            this.playWrongSound();
+            // 动画/音效立刻播放：与「记得/答对」同一起播时机，不被统计重活延迟。
+            // 一目十行「重点攻克」进入时自动判为不知道的词不再重播反馈动画与音效（本来就是已判状态）
+            if (!this._proAutoAnswered) {
+                this.playAnimation('neutral');
+                this.playWrongSound();
+            }
 
             // 统计落盘/错题写入推迟到动画播完之后（见 _deferStatsAfterAnswer）
             this._deferStatsAfterAnswer(() => {
@@ -8952,6 +9124,490 @@ ${example ? `- 例句：${example}` : ''}
 
         // 关闭记忆方法
         this.closeMemoryAid();
+
+        // 记得么 Pro「重点攻克」首轮：浏览时被标记为不熟悉的词，进入即呈现「不知道」状态
+        // （释义/例句直接揭示，「不记得」已转为「如何记忆？」可直接调 AI）；复习轮与重练不重复触发
+        if (this._proFocusRef === this.sessionWords && !this._isReviewRound && !this._isRetryMode
+            && !this.wordFirstResults[this.currentWordIndex]) {
+            this._proAutoAnswered = true; // 跳过 showWord 末尾的每题计时启动
+            const lock = this._inputLockUntil;
+            this._inputLockUntil = 0; // 绕开作答防误触缓冲（此判定由程序发起，非用户点击）
+            this.handleRememberNotRemembered(word);
+            this._inputLockUntil = lock;
+            // 自动判为「不知道」时也朗读一次（尊重「自动发音」设置），便于听音记词
+            if (this.settings.autoSound) this.speak(word.word);
+        }
+    }
+
+    // ===== 记得么 Pro「一目十行」=====
+    // 会话开头整页铺出单词小卡：单击看释义并查词，左键长按标记不熟；
+    // 全部翻完后用不熟词列表切回传统「记得么」一页一词重点攻克。
+    isRememberProModeOn() {
+        return !!this.settings.rememberProMode;
+    }
+
+    _proWordKey(word) {
+        return (word && word._bookId ? word._bookId : (this.currentBook && this.currentBook.id) || '') +
+            ':' + String((word && word.word) || '').toLowerCase();
+    }
+
+    _showRememberProBoard() {
+        const src = this.sessionWords;
+        if (!this._proBrowse || this._proBrowse.src !== src) {
+            this._proBrowse = {
+                src: src,
+                words: src.slice(),
+                page: 0,
+                pageSize: 0, // 进入浏览时按可用高度/列数动态计算（见 _calcRmProPageSize），保证一页不出现滚动条
+                unknown: new Map(),
+                revealed: new Set()
+            };
+        }
+        // 浏览阶段不计时、不跑答题定时器与旧切题回调
+        this._wordStartT = null;
+        this._clearAnswerTimer();
+        this._clearPendingTransitionTimers();
+        this._renderRememberProBoard();
+    }
+
+    _renderRememberProBoard() {
+        const st = this._proBrowse;
+        const board = document.getElementById('modeRememberPro');
+        if (!st || !board) return;
+        const grid = document.getElementById('rmproGrid');
+        if (!grid) return;
+
+        document.getElementById('modeSelectMeaning').classList.add('hidden');
+        document.getElementById('modeSpellWord').classList.add('hidden');
+        document.getElementById('modeRemember').classList.add('hidden');
+        board.classList.remove('hidden');
+        document.getElementById('nextBtn').style.display = 'none';
+        // 长按读条时长与 JS 计时同源，改一处即可
+        grid.style.setProperty('--rmpro-hold-ms', RMPRO_HOLD_MS + 'ms');
+
+        // 无滚动条翻页：首次进入时按当前可用高度与列数算出一页能放下的卡片上限
+        if (!st.pageSize) st.pageSize = this._calcRmProPageSize(st.words);
+
+        const totalPages = this._rmProPageCount();
+        st.page = Math.max(0, Math.min(st.page, totalPages - 1));
+        const start = st.page * st.pageSize;
+        grid.textContent = '';
+        const slice = st.words.slice(start, start + st.pageSize);
+        slice.forEach(word => {
+            grid.appendChild(this._buildRmProCard(word));
+        });
+        this._applyRmProColumns(slice);
+
+        this._renderRmProUnknown();
+        this._updateRmProPageInfo();
+    }
+
+    // 计算「一页最多放多少张卡」：按面板去掉底部区后的可用高度算出可放行数，再乘以列数。
+    // 页面固定这个数量后网格不再需要滚动条，超出部分交给上一页/下一页切换。
+    // 列数按全部词里最长的词估算（与 _applyRmProColumns 同口径），保证任意一页都不会超高。
+    _calcRmProPageSize(words) {
+        const board = document.getElementById('modeRememberPro');
+        const grid = document.getElementById('rmproGrid');
+        if (!board || !grid || !Array.isArray(words) || !words.length) return 12;
+
+        const gcs = getComputedStyle(grid);
+        const colGap = parseFloat(gcs.columnGap) || 8;
+        const rowGap = parseFloat(gcs.rowGap) || colGap;
+
+        // 卡片高度：用同款空卡探测（高度由 min-height 决定，与内容无关）
+        let cardH = 88;
+        const probeCard = document.createElement('div');
+        probeCard.className = 'rmpro-card';
+        probeCard.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;';
+        grid.appendChild(probeCard);
+        cardH = probeCard.getBoundingClientRect().height || cardH;
+        probeCard.remove();
+
+        // 列数：按最长词估算最小列宽，取该宽度下的最少列数
+        let probe = grid.querySelector('.rmpro-measure');
+        if (!probe) {
+            probe = document.createElement('span');
+            probe.className = 'rmpro-word rmpro-measure';
+            probe.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden;white-space:nowrap;pointer-events:none;';
+            grid.appendChild(probe);
+        }
+        const longest = words.reduce((a, b) => {
+            return String((b && b.word) || '').length > String((a && a.word) || '').length ? b : a;
+        }, words[0]);
+        probe.textContent = String((longest && longest.word) || '');
+        const minW = Math.max(96, Math.min(240, Math.ceil(probe.getBoundingClientRect().width) + 26));
+        // 全浏览期固定列宽：分页大小按「列数 × 行数」计算，列数固定才能保证每页都排满整行、
+        // 不会出现某页因为本页长词变少而多出一列、最后一排空出几个格子
+        if (this._proBrowse) this._proBrowse.minColWidth = minW;
+        const gridW = grid.clientWidth
+            - (parseFloat(gcs.paddingLeft) || 0)
+            - (parseFloat(gcs.paddingRight) || 0);
+        const cols = Math.max(1, Math.floor((gridW + colGap) / (minW + colGap)));
+
+        // 可用高度：面板内容高 - 底部区（不熟悉 + 翻页）- 两区之间的间距
+        const bcs = getComputedStyle(board);
+        const padT = parseFloat(bcs.paddingTop) || 0;
+        const padB = parseFloat(bcs.paddingBottom) || 0;
+        const boardGap = parseFloat(bcs.rowGap) || 0;
+        const bottom = board.querySelector('.rmpro-bottom');
+        const bottomH = bottom ? bottom.getBoundingClientRect().height : 0;
+        const available = Math.max(cardH, board.clientHeight - padT - padB - bottomH - boardGap - 1);
+        const maxRows = Math.max(1, Math.floor((available + rowGap) / (cardH + rowGap)));
+        return Math.max(cols, cols * maxRows);
+    }
+
+    // 设定网格列宽：Pro 浏览期使用首次算好的固定列宽（见 _calcRmProPageSize），
+    // 保证每页词数都是列数的整数倍、排满整行；无固定值时再按本页最长词自适应
+    _applyRmProColumns(words) {
+        const grid = document.getElementById('rmproGrid');
+        if (!grid) return;
+        const st = this._proBrowse;
+        if (st && st.minColWidth) {
+            grid.style.gridTemplateColumns = 'repeat(auto-fill, minmax(' + st.minColWidth + 'px, 1fr))';
+            return;
+        }
+        if (!words || !words.length) return;
+        let probe = grid.querySelector('.rmpro-measure');
+        if (!probe) {
+            probe = document.createElement('span');
+            probe.className = 'rmpro-word rmpro-measure';
+            probe.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden;white-space:nowrap;pointer-events:none;';
+            grid.appendChild(probe);
+        }
+        const longest = words.reduce((a, b) => {
+            return String((b && b.word) || '').length > String((a && a.word) || '').length ? b : a;
+        }, words[0]);
+        probe.textContent = String((longest && longest.word) || '');
+        // 卡片左右内边距 18 + 边框 2 + 间距余量，避免贴边
+        const need = Math.ceil(probe.getBoundingClientRect().width) + 26;
+        const minW = Math.max(96, Math.min(240, need));
+        grid.style.gridTemplateColumns = 'repeat(auto-fill, minmax(' + minW + 'px, 1fr))';
+    }
+
+    // 视口变化（窗口缩放 / 侧栏宽度变化）后重排浏览页：防抖后按新宽高重算列宽与每页词数
+    _scheduleRmProRelayout() {
+        if (this._rmproRelayoutTimer) clearTimeout(this._rmproRelayoutTimer);
+        this._rmproRelayoutTimer = setTimeout(() => {
+            this._rmproRelayoutTimer = null;
+            this._relayoutRmProBoard();
+        }, 180);
+    }
+
+    _relayoutRmProBoard() {
+        const st = this._proBrowse;
+        const board = document.getElementById('modeRememberPro');
+        if (!st || !board || board.classList.contains('hidden')) return;
+        const oldSize = st.pageSize || 0;
+        const anchor = oldSize ? st.page * oldSize : 0; // 当前页首词在整表里的下标
+        st.minColWidth = 0;
+        st.pageSize = 0;
+        st.pageSize = this._calcRmProPageSize(st.words);
+        // 以原页首词为锚点换算新页码：扩容后不会仍停在旧页
+        st.page = st.pageSize ? Math.floor(anchor / st.pageSize) : 0;
+        this._renderRememberProBoard();
+    }
+
+    _rmProPageCount() {
+        const st = this._proBrowse;
+        if (!st) return 1;
+        return Math.max(1, Math.ceil(st.words.length / st.pageSize));
+    }
+
+    _buildRmProCard(word) {
+        const st = this._proBrowse;
+        const key = this._proWordKey(word);
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'rmpro-card' + (st.unknown.has(key) ? ' is-unknown' : '');
+        card.dataset.key = key;
+        card.innerHTML =
+            '<span class="rmpro-word"></span>' +
+            '<span class="rmpro-extra">' +
+                '<span class="rmpro-mean"></span>' +
+            '</span>' +
+            '<span class="rmpro-flag"><i class="fi-sr-exclamation"></i></span>';
+        card.querySelector('.rmpro-word').textContent = word.word;
+        if (st.revealed.has(key)) this._fillRmProCard(card, word);
+
+        // 左键长按标记/取消不熟词；长按后吞掉尾随 click，避免又触发一次释义展开
+        let holdTimer = 0, visualTimer = 0, longPressed = false;
+        const cancelHold = () => {
+            if (holdTimer) { clearTimeout(holdTimer); holdTimer = 0; }
+            if (visualTimer) { clearTimeout(visualTimer); visualTimer = 0; }
+            card.classList.remove('is-holding'); // 未满时长：读条快速回缩
+        };
+        card.addEventListener('pointerdown', (e) => {
+            if (e.button !== undefined && e.button !== 0) return;
+            // 长按标记仅保留在触屏端（移动端）：桌面端改用「单击展开 → 再单击/双击标记不熟」
+            if (e.pointerType === 'mouse') return;
+            longPressed = false;
+            cancelHold();
+            // 轻点/短按不进入长按反馈：按住超过 tap 阈值才着色 + 扫读条，
+            // 读条时长扣掉已等待的阈值，与 RMPRO_HOLD_MS 的总判定时长保持一致
+            visualTimer = setTimeout(() => {
+                visualTimer = 0;
+                card.style.setProperty('--rmpro-hold-ms', (RMPRO_HOLD_MS - RMPRO_TAP_MS) + 'ms');
+                card.classList.add('is-holding'); // 底部读条线性扫入，同时卡片轻微着色
+            }, RMPRO_TAP_MS);
+            holdTimer = setTimeout(() => {
+                holdTimer = 0;
+                longPressed = true;
+                card.classList.remove('is-holding');
+                this._toggleRmProUnknown(word, card);
+            }, RMPRO_HOLD_MS);
+        });
+        card.addEventListener('pointerup', cancelHold);
+        card.addEventListener('pointerleave', cancelHold);
+        card.addEventListener('pointercancel', cancelHold);
+        card.addEventListener('contextmenu', (e) => e.preventDefault());
+        card.addEventListener('dragstart', (e) => e.preventDefault());
+        card.addEventListener('click', () => {
+            if (longPressed) { longPressed = false; return; }
+            this._handleRmProCardClick(word, card);
+        });
+        return card;
+    }
+
+    // 小卡点击状态机（网页端「双击标记不熟」）：
+    // 默认态 → 单击只展开释义；已展开 → 再单击标记为不熟悉（快速双击会一次走到这一步）；
+    // 已是不熟悉 → 单击恢复最初默认态（取消标记并收起释义）
+    _handleRmProCardClick(word, card) {
+        const st = this._proBrowse;
+        if (!st || !card) return;
+        const key = this._proWordKey(word);
+        this._disarmRmProAutoReset(card); // 有新的点击动作：先取消上一次的自动恢复计时
+        if (st.unknown.has(key)) {
+            st.unknown.delete(key);
+            st.revealed.delete(key);
+            card.classList.remove('is-unknown');
+            this._clearRmProCard(card);
+            this._renderRmProUnknown();
+            this._updateRmProPageInfo();
+            return;
+        }
+        if (st.revealed.has(key)) {
+            // 已展开释义：第二次点击 = 标记不熟（此时 _toggle 只会做「加入不熟」分支）
+            this._toggleRmProUnknown(word, card);
+            return;
+        }
+        this._revealRmProWord(word, card);
+    }
+
+    _fillRmProCard(card, word) {
+        clearTimeout(card._rmproClearTimer); // 展开时撤销「收起后清空释义」的延迟任务
+        const defs = Array.isArray(word.definitions) ? word.definitions : [];
+        const meaning = defs.slice(0, 2)
+            .map(d => String((d && d.pos ? d.pos + ' ' : '') + ((d && d.meaning) || '')).trim())
+            .filter(Boolean).join('；');
+        card.querySelector('.rmpro-mean').textContent = meaning;
+        card.classList.add('is-revealed');
+    }
+
+    // 收起释义，回到只显示单词的默认态（先播收起动画，动画结束后再清空文本）
+    _clearRmProCard(card) {
+        const mean = card.querySelector('.rmpro-mean');
+        if (!mean) return;
+        card.classList.remove('is-revealed');
+        clearTimeout(card._rmproClearTimer);
+        card._rmproClearTimer = setTimeout(() => {
+            // 期间又被展开：保留当前释义，避免把新内容清掉
+            if (!card.classList.contains('is-revealed')) mean.textContent = '';
+        }, 260);
+    }
+
+    _revealRmProWord(word, card) {
+        const st = this._proBrowse;
+        if (!st || !card) return;
+        const key = this._proWordKey(word);
+        // 再点一次：收起释义，切回默认态（不重复朗读/查词）
+        if (st.revealed.has(key)) {
+            st.revealed.delete(key);
+            this._disarmRmProAutoReset(card);
+            this._clearRmProCard(card);
+            return;
+        }
+        st.revealed.add(key);
+        this._fillRmProCard(card, word);
+        this.speak(word.word);
+        // 查词详情：仅在 Obsidian 宿主且开启「右侧窗口查词」时交给右侧栏承接；
+        // 网页版不再自动展开顶部查词面板，避免扫词时被弹层打断
+        try {
+            if (typeof window.showWordDetailInSidebar === 'function') window.showWordDetailInSidebar(word.word);
+        } catch (e) { /* 忽略 */ }
+        // 单击展开后若 10 秒内没有进一步「标记不熟」，自动收回到默认态
+        this._armRmProAutoReset(card, key);
+    }
+
+    // 单击展开后的自动恢复：10 秒内未转为不熟则收起释义（翻页后卡片已重建的，只复位状态）
+    _armRmProAutoReset(card, key) {
+        this._disarmRmProAutoReset(card);
+        card._rmproResetTimer = setTimeout(() => {
+            card._rmproResetTimer = 0;
+            const st = this._proBrowse;
+            if (!st) return;
+            // 期间已标记不熟或已手动收起：保持现状
+            if (st.unknown.has(key) || !st.revealed.has(key)) return;
+            st.revealed.delete(key);
+            // 卡片可能已随翻页重建：仅状态复位即可，仍在页面上时一并收起释义
+            if (card.isConnected) this._clearRmProCard(card);
+        }, 10000);
+    }
+
+    _disarmRmProAutoReset(card) {
+        if (card && card._rmproResetTimer) {
+            clearTimeout(card._rmproResetTimer);
+            card._rmproResetTimer = 0;
+        }
+    }
+
+    _toggleRmProUnknown(word, card) {
+        const st = this._proBrowse;
+        if (!st) return;
+        const key = this._proWordKey(word);
+        const markingUnknown = !st.unknown.has(key);
+        if (markingUnknown) st.unknown.set(key, word);
+        else st.unknown.delete(key);
+        if (card) card.classList.toggle('is-unknown', markingUnknown);
+        // 已转为不熟：撤销「10 秒未操作自动收起」的计时
+        if (markingUnknown && card) this._disarmRmProAutoReset(card);
+        // 标记为不熟时顺便展开释义，省去再点一次（已展开的不重复处理）
+        if (markingUnknown && card && !st.revealed.has(key)) {
+            st.revealed.add(key);
+            this._fillRmProCard(card, word);
+        }
+        this._renderRmProUnknown();
+        this._updateRmProPageInfo();
+    }
+
+    _renderRmProUnknown() {
+        const st = this._proBrowse;
+        const wrap = document.getElementById('rmproUnknown');
+        const list = document.getElementById('rmproUnknownList');
+        const countEl = document.getElementById('rmproUnknownCount');
+        if (!st || !wrap || !list) return;
+        list.textContent = '';
+        const items = Array.from(st.unknown.values());
+        if (countEl) countEl.textContent = items.length;
+        // 无选中也保留这块区域的占位高度（见 CSS .rmpro-unknown），只清空内容
+        if (!items.length) return;
+        items.forEach(word => {
+            // 与「阅读联想记忆」关键词标签一致：标签本体不可点，右侧独立的删除按钮负责移除
+            const chip = document.createElement('span');
+            chip.className = 'rmpro-chip';
+            chip.innerHTML = '<span class="rmpro-chip-word"></span>' +
+                '<button type="button" class="rmpro-chip-remove" title="移除">×</button>';
+            chip.querySelector('.rmpro-chip-word').textContent = word.word;
+            chip.querySelector('.rmpro-chip-remove').addEventListener('click', (e) => {
+                e.stopPropagation();
+                const key = this._proWordKey(word);
+                if (st.unknown.has(key)) st.unknown.delete(key);
+                const card = document.querySelector('#rmproGrid .rmpro-card[data-key="' + this._cssEscape(key) + '"]');
+                if (card) card.classList.remove('is-unknown');
+                this._renderRmProUnknown();
+                this._updateRmProPageInfo();
+            });
+            list.appendChild(chip);
+        });
+        wrap.classList.remove('hidden');
+    }
+
+    // data-key 属性选择器转义：键含词书ID与冒号，统一走 CSS.escape（不支持时退回转义引号/反斜杠）
+    _cssEscape(v) {
+        const s = String(v == null ? '' : v);
+        try {
+            if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(s);
+        } catch (e) { /* 忽略 */ }
+        return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    }
+
+    _updateRmProPageInfo() {
+        const st = this._proBrowse;
+        if (!st) return;
+        const info = document.getElementById('rmproPageInfo');
+        const prevBtn = document.getElementById('rmproPrevBtn');
+        const nextBtn = document.getElementById('rmproNextBtn');
+        const totalPages = this._rmProPageCount();
+        if (info) info.textContent = (st.page + 1) + ' / ' + totalPages;
+        if (prevBtn) prevBtn.disabled = st.page <= 0;
+        if (nextBtn) {
+            const last = st.page >= totalPages - 1;
+            const n = st.unknown.size;
+            nextBtn.innerHTML = last
+                ? '<i class="fi-rr-flag"></i>开始攻克' + (n ? ' (' + n + ')' : '')
+                : '下一页<i class="fi-rr-angle-right"></i>';
+        }
+    }
+
+    _rmProPrevPage() {
+        const st = this._proBrowse;
+        if (!st || st.page <= 0) return;
+        st.page--;
+        this._renderRememberProBoard();
+    }
+
+    _rmProNextPage() {
+        const st = this._proBrowse;
+        if (!st) return;
+        if (st.page < this._rmProPageCount() - 1) {
+            st.page++;
+            this._renderRememberProBoard();
+        } else {
+            this._startRmProFocus();
+        }
+    }
+
+    // 浏览全部结束后：以不熟词开启一轮「重点攻克」，强制传统记得么（一页一词），
+    // 记为复习模式（不推进词书进度），练完照常进入结算
+    _startRmProFocus() {
+        const st = this._proBrowse;
+        if (!st) return;
+        // 攻克顺序随机打乱：不沿用标记先后（Map 插入顺序）与原列表顺序，
+        // 避免靠顺序记忆形成「假熟练」，每轮都重新洗牌
+        const focusWords = this.shuffleArray(Array.from(st.unknown.values()));
+        this._proBrowse = null;
+        const board = document.getElementById('modeRememberPro');
+        if (board) board.classList.add('hidden');
+
+        // 已浏览完整个窗口：确认「开始攻克」即视为本批次看完，把书签推进到窗口末尾，
+        // 避免下次学习又从头重复浏览同一批词（错题复习/收藏词单等无窗口场景不推进）
+        if (!this.isReviewMode && this.currentBook && typeof this._sessionWindowEnd === 'number') {
+            try {
+                const fresh = Storage.getBook(this.currentBook.id);
+                const cur = (fresh && fresh.progress && fresh.progress.currentIndex) || 0;
+                const next = Math.max(cur, this._sessionWindowEnd);
+                Storage.updateBookProgress(this.currentBook.id, {
+                    currentIndex: next,
+                    lastPracticeAt: new Date().toISOString()
+                });
+                this.loadBooks();
+            } catch (e) { /* 忽略 */ }
+        }
+
+        if (!focusWords.length) {
+            this.showToast('已浏览完本轮单词，未标记不熟悉的词', 'info');
+            this.showCompletion();
+            return;
+        }
+
+        this._proFocusRef = focusWords;
+        this.sessionWords = focusWords; // 新数组引用：showWord 会按新一轮重新快照
+        this.currentWordIndex = 0;
+        this.sessionResults = { correct: 0, wrong: 0, unknown: 0 };
+        this.wordResults = [];
+        this.wordFirstResults = [];
+        this.wordWrongOptions = [];
+        this.hintUsedForWords = [];
+        this.spellHint = [];
+        this.lastWordInfo = null;
+        this._answerDurations = [];
+        this._answerRecords = [];
+        this.sessionStatsRecorded = { correct: 0, wrong: 0, unknown: 0 };
+        this.startTime = Date.now();
+        this.sessionModeOverride = ['remember']; // 强制传统「记得么」一页一词
+        this.isReviewMode = true; // 重点攻克属于补练，不推进词书进度
+        this._isSm2Review = false;
+        this.showToast('开始攻克 ' + focusWords.length + ' 个不熟悉的单词', 'success');
+        this.showWord();
     }
 
     // 处理记得么模式的点击
@@ -9627,7 +10283,9 @@ ${example ? `- 例句：${example}` : ''}
         if (exampleText && _hasLetters) {
             exampleHtml = String(exampleText)
                 .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-                .replace(/\b[\w']+\b/g, (match) => {
+                // 词元允许内部连字符（like-minded / brand-new）作为一个整体参与挖空，
+                // 否则按 \b[\w']+\b 会在连字符处拆成 Like / minded 两段而无法命中目标词
+                .replace(/[\w']+(?:-[\w']+)*/g, (match) => {
                     if (this.shouldHideWord(word.word, match)) {
                         // 例句里是目标词的规则变形（awaiting / awaited / apples）：只挖空与目标词一致的前缀，
                         // 变形后缀（ing/ed/s）保留可见——句子语法不被破坏，泄出的后缀也不是拼写答案；
@@ -9636,7 +10294,9 @@ ${example ? `- 例句：${example}` : ''}
                             && match.length > _spellWordTarget.length
                             && /^[a-zA-Z]+$/.test(match)
                             && match.toLowerCase().startsWith(_targetLower)) {
-                            return _blankHtml(_spellWordTarget.length, match.slice(0, _spellWordTarget.length), true) + match.slice(_spellWordTarget.length);
+                            // 后缀（-s/-ed/-ing）用与回填字母一致的正文色，避免整词呈灰色
+                            return _blankHtml(_spellWordTarget.length, match.slice(0, _spellWordTarget.length), true)
+                                + `<span class="example-inflection">${match.slice(_spellWordTarget.length)}</span>`;
                         }
                         // 下划线在词长基础上两端各加 1 个字符（总加 2 个，最终由 _fitSpellBlankUnderlines 实测校正）
                         // 字母层用隐藏的目标词撑出等宽框并居中，输入从左端逐字出现
@@ -9783,6 +10443,7 @@ ${example ? `- 例句：${example}` : ''}
         input.focus();
         // 本题发音标记复位（作答完成后播报发音，一题至多一次）
         this._spellSpokenIdx = null;
+        this._spellSubmittedIdx = null;
         
         // 复位「不知道」按钮（上一题可能已转为「如何记忆？」）
         const unknownBtnReset = document.getElementById('unknownSpellBtn');
@@ -10379,6 +11040,9 @@ ${example ? `- 例句：${example}` : ''}
     submitSpell() {
         if (this._isPracticePaused()) return; // 暂停期间不接受作答
         if (this._isInputLocked()) return; // 快速切题后的防误触缓冲：忽略连点/回车
+        // 同一题只提交一次：槽位填满后的自动提交可能排队多次（补删改字母、回车等），
+        // 重复提交会重复起播发音回调，最终连续切两次题，把下一张刚出现的卡片闪过去
+        if (this._spellSubmittedIdx === this.currentWordIndex) return;
         const word = this.sessionWords[this.currentWordIndex];
         // 用户已作出判断（拼写完成）：停在此刻计入答题耗时
         this._stampAnswerTime();
@@ -10401,6 +11065,7 @@ ${example ? `- 例句：${example}` : ''}
 
         // 只有答对时才更新结果和播放动画
         if (isCorrect) {
+            this._spellSubmittedIdx = this.currentWordIndex; // 标记本题已提交，阻止重复提交再次切题
             // 如果使用过提示，即使答对也记录为unknown
             if (usedHint) {
                 console.log(`⚠️ 使用过提示，记录为unknown`);
@@ -10457,6 +11122,8 @@ ${example ? `- 例句：${example}` : ''}
             // 仅「干净答对」（未用提示、无拼错容错）才亮绿色；
             // 过程已判预警/错误时，其动画已在当场播放，切题时不重复播放
             if (spellFinalState === 'correct') {
+                // 正式轮拼错（疏忽）+ 复习轮首次干净拼对：EF 影响减半
+                this._maybeHalveEfForFirstReviewSpell(word);
                 this.playAnimation(true);
                 this.playCorrectSound();
             }
@@ -10490,11 +11157,15 @@ ${example ? `- 例句：${example}` : ''}
     // 拼写模式作答后播报单词标准发音：先留出结果音效的时长，再起播单词读音；
     // 传入 done 时在发音结束后回调（异常/无回调时用兜底计时，避免卡在本题）
     _playSpellAnswerPronunciation(word, done) {
+        // 本题发音令牌：切题后（showWord 会递增令牌）旧音频的 onEnd 一律作废，
+        // 否则上一题的发音播完会把刚显示的新词直接切走
+        const token = ++this._spellPronToken;
         const finish = (() => {
             let called = false;
             return () => {
                 if (called) return;
                 called = true;
+                if (token !== this._spellPronToken) return;
                 if (done) done();
             };
         })();
@@ -10578,6 +11249,13 @@ ${example ? `- 例句：${example}` : ''}
         const isFirstSkip = !this.wordFirstResults[idx];
         if (isFirstSkip) {
             this._stampAnswerTime();
+            this.wordFirstResults[idx] = 'unknown';
+            this.sessionResults.unknown++;
+        } else if (this.wordFirstResults[idx] !== 'unknown') {
+            // 已拼对/拼错后再点「不知道」：最终判定统一为 unknown，
+            // 否则切题重绘仍按首答绿色/红色着色，与本题的黄色「不知道」态不一致
+            if (this.wordFirstResults[idx] === 'correct') this.sessionResults.correct = Math.max(0, this.sessionResults.correct - 1);
+            else if (this.wordFirstResults[idx] === 'wrong') this.sessionResults.wrong = Math.max(0, this.sessionResults.wrong - 1);
             this.wordFirstResults[idx] = 'unknown';
             this.sessionResults.unknown++;
         }
@@ -10746,6 +11424,18 @@ ${example ? `- 例句：${example}` : ''}
 
     // 下一个单词
     nextWord() {
+        // Pro 浏览页（一目十行）：底部「跳过」等同翻页，不推进逐词答题流程
+        if (this._proBrowse && this._proBrowse.src === this.sessionWords) {
+            this._rmProNextPage();
+            return;
+        }
+        // 防重复切题：当前词刚出现、尚未作答时，若还有回调（自动提交/发音回调/定时器）
+        // 在同一瞬间再次推进，会把这张卡片直接闪过去，并把该词留到下一轮单独出现。
+        // 正常作答后的切题都发生在显示 400ms 之后（作答区本身还有 600ms 防误触锁），不受影响。
+        if (this._wordShownAt && Date.now() - this._wordShownAt < 400
+            && !(this.wordFirstResults && this.wordFirstResults[this.currentWordIndex])) {
+            return;
+        }
         // 清除自动下一题计时器
         if (this.autoNextTimer) {
             clearTimeout(this.autoNextTimer);
@@ -10838,7 +11528,10 @@ ${example ? `- 例句：${example}` : ''}
         if (this._roundMasterIdx && this._roundMasterIdx.length === this.sessionWords.length) {
             const mi = this._roundMasterIdx[this.currentWordIndex];
             if (mi >= 0 && mi < this._roundStatus.length) {
-                if (this._isReviewRound) {
+                if (this._tooEasyExcluded && this._tooEasyExcluded.has(mi)) {
+                    // 「不再学习」移出的词：无论此前是否答错，都保持「已移出」，不进入复习轮
+                    this._roundStatus[mi] = 'excluded';
+                } else if (this._isReviewRound) {
                     // 复习答对 → 标绿（reviewed）；仍答错则保持原 wrong/unknown，留待下一复习轮。
                     // 三个练习模式统一区分两种答错：疏忽（复习轮1即答对）1 轮即过；
                     // 复习轮里又答错一次 = 完全不熟，须连续 2 轮干净答对才判过（防运气答对/蒙对），
@@ -10875,12 +11568,32 @@ ${example ? `- 例句：${example}` : ''}
         if (!this.lastWordInfo) return;
 
         // 上一个单词的索引：exact currentWordIndex - 1
-        const prevIndex = this.currentWordIndex - 1;
-        if (prevIndex < 0 || !this.sessionWords[prevIndex]) return;
+        let prevIndex = this.currentWordIndex - 1;
+        let prevWord = prevIndex >= 0 ? this.sessionWords[prevIndex] : null;
 
-        // 保证待返回索引对应的是 lastWordInfo 记录的单词，避免复习/乱序时错位
-        const prevWord = this.sessionWords[prevIndex];
-        if (prevWord.originalIndex !== this.lastWordInfo.originalIndex) return;
+        // 跨轮边界：正式轮最后一个词答完会自动进入复习轮首题，此时右上角「上一题」仍是
+        // 上一轮最后练的那个词，但该词不在当前轮的 sessionWords 里，直接按下标回退会取不到
+        // （表现为点击无响应）。此时从本轮主列表找回该词，放到当前位作为重练项展示。
+        if (prevIndex < 0 || !prevWord || prevWord.originalIndex !== this.lastWordInfo.originalIndex) {
+            const found = this._findRoundWordForLastWord();
+            if (!found) return;
+            // 该词若已在当前轮列表稍后位置（上一轮答错、已进复习池），先移走，避免同词出现两次
+            if (this._roundMasterIdx && this._roundMasterIdx.length === this.sessionWords.length) {
+                for (let i = this.currentWordIndex; i < this.sessionWords.length; i++) {
+                    if (this.sessionWords[i] !== found.word) continue;
+                    this.sessionWords.splice(i, 1);
+                    this._roundMasterIdx.splice(i, 1);
+                    break;
+                }
+            }
+            prevIndex = this.currentWordIndex;
+            this.sessionWords.splice(prevIndex, 0, found.word);
+            if (this._roundMasterIdx && this._roundMasterIdx.length === this.sessionWords.length - 1) {
+                this._roundMasterIdx.splice(prevIndex, 0, found.masterIndex);
+            }
+            prevWord = found.word;
+        }
+        if (prevIndex < 0 || !prevWord) return;
 
         // 清除自动下一题计时器，避免返回后又被切走
         if (this.autoNextTimer) {
@@ -10906,6 +11619,23 @@ ${example ? `- 例句：${example}` : ''}
         this.currentWordIndex = prevIndex;
         this._viewingLastWord = true; // 标记为查看上一题：不重新计时
         this.showWord();
+    }
+
+    // 在本轮主列表里按 lastWordInfo 定位「上一题」对应的单词（跨轮点击时用）
+    _findRoundWordForLastWord() {
+        const info = this.lastWordInfo;
+        if (!info || !Array.isArray(this._roundWords)) return null;
+        const infoBook = info.bookId || (this.currentBook && this.currentBook.id);
+        for (let i = 0; i < this._roundWords.length; i++) {
+            const w = this._roundWords[i];
+            if (!w || String(w.word || '') !== String(info.word || '')) continue;
+            const wBook = w._bookId || (this.currentBook && this.currentBook.id);
+            if (wBook && infoBook && wBook !== infoBook) continue;
+            if (Number.isInteger(w.originalIndex) && Number.isInteger(info.originalIndex)
+                && w.originalIndex !== info.originalIndex) continue;
+            return { word: w, masterIndex: i };
+        }
+        return null;
     }
 
     // 记录本题「首次作出判断」的时刻（幂等：只记第一次）
@@ -11078,6 +11808,11 @@ ${example ? `- 例句：${example}` : ''}
     // 跳过单词
     skipWord() {
         if (this._isPracticePaused()) return; // 暂停期间不接受作答
+        // Pro 浏览页（一目十行）：跳过即翻到下一页，不把当前词记为「不知道」
+        if (this._proBrowse && this._proBrowse.src === this.sessionWords) {
+            this._rmProNextPage();
+            return;
+        }
         // 如果是首次答题，记录首次结果（统计落盘延后到切题渲染之后）
         const idx = this.currentWordIndex;
         const word = this.sessionWords[idx];
@@ -11141,6 +11876,9 @@ ${example ? `- 例句：${example}` : ''}
         this._reviewResultBase = null;
         this._reviewFlag = {}; // 新一轮：清空「不熟词」连对2轮判定状态
         this._reviewStreak = {};
+        this._tooEasyExcluded = new Set(); // 新一轮：本轮被「不再学习」移出的主列表下标
+        this._roundWordModes = []; // 新一轮：每个主列表下标首次练习用的模式（判断「拼写疏忽」用）
+        this._efHalfAdjusted = new Set(); // 已做过「拼写疏忽 EF 减半」补偿的主列表下标
         this._sm2Backups = {}; // 新一轮：清空 SM-2 记忆快照
     }
 
@@ -11150,6 +11888,8 @@ ${example ? `- 例句：${example}` : ''}
         if (!this._roundWords.length) return false;
         const failed = [];
         this._roundWords.forEach((_, i) => {
+            // 「不再学习」移出的词即使此前答错，也不再进入复习轮
+            if (this._tooEasyExcluded && this._tooEasyExcluded.has(i)) return;
             const st = this._roundStatus[i];
             if (st === 'wrong' || st === 'unknown') failed.push(i);
         });
@@ -11239,9 +11979,24 @@ ${example ? `- 例句：${example}` : ''}
                 lastPracticeAt: new Date().toISOString()
             });
             
-            // 重新渲染词书列表以显示更新
-            this.loadBooks();
+            // 词书列表重渲挪到后台（练习中不重渲，退出练习后再刷新一次），
+            // 避免每题作答都在主线程整块重建首页列表导致秒切卡顿
+            this._scheduleBookListRefresh();
         }
+    }
+
+    // 合并刷新首页词书列表：练习中不断顺延，回到首页后再真正重渲
+    _scheduleBookListRefresh() {
+        if (this._bookListRefreshTimer) return;
+        this._bookListRefreshTimer = setTimeout(() => {
+            this._bookListRefreshTimer = null;
+            const learning = document.getElementById('learningScreen');
+            if (learning && !learning.classList.contains('hidden')) {
+                this._scheduleBookListRefresh();
+                return;
+            }
+            this.loadBooks();
+        }, 1200);
     }
 
     // 更新单词统计显示（显示正确率/练习次数）
@@ -11514,11 +12269,50 @@ ${example ? `- 例句：${example}` : ''}
                 }
             }
             const newMemory = Storage.sm2(quality, prevMemory, gainScale);
-            Storage.setWordMemory(bookId, wordText, newMemory);
+            // 落盘时顺便做「每日复习量均衡」：把到期日摊到附近较空的日期（只小幅浮动）
+            Storage.setWordMemory(bookId, wordText, newMemory, true);
             
             console.log(`🧠 SM-2: "${wordText}" [${modeKey}×${gainScale}] quality=${quality} EF=${newMemory.ef.toFixed(2)} interval=${newMemory.interval}d next=${newMemory.nextReviewDate.slice(0,10)}`);
         } catch (e) {
             console.warn('SM-2 记忆更新失败:', e);
+        }
+    }
+
+    /**
+     * 拼写模式「疏忽减半」：正式轮首次拼错（wrong）后，复习轮第一次就干净拼对，
+     * 说明第一次多半只是手滑，把那次答错造成的 EF 降幅补偿回一半。
+     * 复习轮再次拼错（_reviewFlag 已置位）则不补偿，保留原来的全量降分。
+     */
+    _maybeHalveEfForFirstReviewSpell(word) {
+        try {
+            if (!this._isReviewRound) return;
+            if (!word || this.currentMode !== 'spell') return;
+            const mi = this._curMasterIndex();
+            if (mi < 0) return;
+            // 正式轮首次结果必须是「拼错」，且首次练习模式是拼写
+            if (!this._roundStatus || this._roundStatus[mi] !== 'wrong') return;
+            if (this._roundWordModes && this._roundWordModes[mi] !== 'spell') return;
+            // 只能是复习轮的第一遍；复习轮里再次拼错就不算疏忽，保留全量减分
+            if (this._reviewFlag && this._reviewFlag[mi]) return;
+            if (!this._efHalfAdjusted) this._efHalfAdjusted = new Set();
+            if (this._efHalfAdjusted.has(mi)) return;
+
+            const bookId = word._bookId || (this.currentBook && this.currentBook.id);
+            if (!bookId) return;
+            const key = `${bookId}:${word.word}`;
+            const backup = this._sm2Backups ? this._sm2Backups[key] : null;
+            const prevEf = (backup && typeof backup.ef === 'number') ? backup.ef : 2.5;
+            const mem = Storage.getWordMemory(bookId, word.word);
+            if (!mem || typeof mem.ef !== 'number') return;
+            const lost = Math.max(0, prevEf - mem.ef);
+            if (lost <= 0.01) return; // 本来就没被扣分（已到 EF 下限）时无需补偿
+            mem.ef = Math.min(prevEf, Math.max(1.3, mem.ef + lost / 2));
+            Storage.setWordMemory(bookId, word.word, mem);
+            this._efHalfAdjusted.add(mi);
+            console.log(`🧠 拼写疏忽补偿: "${word.word}" EF ${(prevEf - lost).toFixed(2)} → ${mem.ef.toFixed(2)}（减半）`);
+            this.updateSm2Panel();
+        } catch (e) {
+            console.warn('拼写疏忽 EF 补偿失败:', e);
         }
     }
 
@@ -11532,8 +12326,8 @@ ${example ? `- 例句：${example}` : ''}
         // 复习轮：不更新错题列表（复习不计入练习记录）
         if (this._isReviewRound) return;
 
-        // 「太简单」的词不再进入错题复习队列
-        if (Storage.loadTooEasySet().has(`${word._bookId || this.currentBook.id}:${word.word}`)) return;
+        // 「太简单」的词不再进入错题复习队列（用会话级缓存，避免每题遍历整份记忆）
+        if (this._ensureTooEasySet().has(`${word._bookId || this.currentBook.id}:${word.word}`)) return;
 
         // ⚠️ 注意：统计更新已在 selectOption 中完成，这里不需要重复调用
         // this.updateWordStats(word, false); // ❌ 已移除，避免重复统计
@@ -11579,14 +12373,28 @@ ${example ? `- 例句：${example}` : ''}
             this.books = Storage.loadBooks();
         }
         
-        // 实时更新右侧待复习单词数量
-        this.checkReview();
+        // 待复习数量/到期列表的重算合并到后台：练习中不跟着每题跑（遍历全部记忆较慢）
+        this._scheduleReviewPanelRefresh();
         
         // 实时更新完成页面的复习按钮
         const reviewBtn = document.getElementById('reviewWrongBtn');
         if (reviewBtn && existingWrong.length > 0) {
             reviewBtn.textContent = `复习错题 (${existingWrong.length})`;
         }
+    }
+
+    // 合并刷新待复习/到期面板：持续刷题时不断顺延，离开练习页后再重算渲染
+    _scheduleReviewPanelRefresh() {
+        if (this._reviewPanelTimer) return;
+        this._reviewPanelTimer = setTimeout(() => {
+            this._reviewPanelTimer = null;
+            const learning = document.getElementById('learningScreen');
+            if (learning && !learning.classList.contains('hidden')) {
+                this._scheduleReviewPanelRefresh();
+                return;
+            }
+            this.checkReview();
+        }, 1200);
     }
 
     // 从错题列表中移除已答对的单词（复习模式答对时调用）
@@ -11615,8 +12423,8 @@ ${example ? `- 例句：${example}` : ''}
             // 重新加载词书数据（确保checkReview能获取最新数据）
             this.books = Storage.loadBooks();
             
-            // 实时更新右侧待复习单词数量
-            this.checkReview();
+            // 待复习面板重算合并到后台（练习中不跟着每题跑）
+            this._scheduleReviewPanelRefresh();
             
             // 实时更新完成页面的复习按钮
             const reviewBtn = document.getElementById('reviewWrongBtn');
@@ -12023,6 +12831,8 @@ ${example ? `- 例句：${example}` : ''}
 
         // 本轮（30-50 词等）结束：整块释放发音缓冲与语音队列，防止长会话累积占用内存
         this.clearAudioCache();
+        // 本轮结束：立即落盘本轮全部作答记录（含 user/ 文件镜像），不依赖后台节流
+        try { Storage.flushConfigNow(); } catch (e) { /* 忽略 */ }
 
         // 停止今日统计显示定时器
         this.stopStatsDisplayTimer();
@@ -12216,6 +13026,7 @@ ${example ? `- 例句：${example}` : ''}
         this.isReviewMode = true; // 标记为复习模式
         this._isSm2Review = false;
         this.sessionStartIndex = currentProgress; // 保持当前进度，不倒退
+        this._sessionWindowEnd = undefined; // 错题复习不按窗口推进书签
         this._answerDurations = []; // 重置答题耗时统计
         this._answerRecords = []; // 重置本轮每词耗时记录（结算页散点图）
         this.startTime = Date.now();
@@ -12299,6 +13110,8 @@ ${example ? `- 例句：${example}` : ''}
 
     // 返回首页
     backToHome() {
+        // 返回首页前把尚未落盘的作答立即写盘（含 user/ 文件镜像）
+        try { Storage.flushConfigNow(); } catch (e) { /* 忽略 */ }
         // 停止今日统计显示定时器
         this.stopStatsDisplayTimer();
 
@@ -12515,6 +13328,9 @@ ${example ? `- 例句：${example}` : ''}
 
         // 学习时长计时冻结：把暂停区间排除在会话时长之外（结算与实时显示都不计入）
         this._pauseStudyClock();
+
+        // 暂停是天然的静默点：把内存中尚未落盘的作答立即写盘（含 user/ 文件镜像）
+        try { Storage.flushConfigNow(); } catch (e) { /* 忽略 */ }
     }
 
     // 继续：撤下遮罩，按剩余时间恢复本题倒计时与自动切题计时
@@ -14154,6 +14970,7 @@ ${example ? `- 例句：${example}` : ''}
             wreWereadKey: String(this.settings.wreWereadKey || ''), // 微信读书划线导出专用 Key（在「微信读书设置」弹窗维护，此处仅沿用）
             wreKeyConfirmed: !!this.settings.wreKeyConfirmed, // 是否已确认沿用原著榜 Key（同上）
             selectProMode: !!this.settings.selectProMode, // 「看单词选释义」Pro 版（由栏右侧刷新图标即时切换，此处仅沿用）
+            rememberProMode: !!this.settings.rememberProMode, // 「记得么」Pro 版（一目十行，长按模式按钮即时切换，此处仅沿用）
             exampleFillDict: String(this.settings.exampleFillDict || ''), // 「例句填充」旧版单选字段（保留兼容）
             exampleFillDicts: Array.isArray(this.settings.exampleFillDicts) ? this.settings.exampleFillDicts.filter(Boolean) : [] // 「例句填充」多选词典列表
         };
@@ -14182,6 +14999,19 @@ ${example ? `- 例句：${example}` : ''}
         // 正在作答「看单词选释义」时按新口径重算当前题选项（已作答状态不受影响）
         const word = this.sessionWords && this.sessionWords[this.currentWordIndex];
         if (this.currentMode === 'select' && word) this.generateOptions(word);
+    }
+
+    // 切换「记得么」Pro 版（一目十行）：即时生效并立即落盘
+    setRememberProMode(on) {
+        this.settings.rememberProMode = !!on;
+        Storage.saveSettings(this.settings);
+        this.updateSelectProUI();
+        if (!on) this._proBrowse = null; // 关闭 Pro：退出浏览页，回到传统逐词流程
+        // 正在「记得么」作答时按新口径重画：关闭 Pro 立即回到传统一页一词
+        if (this.currentMode === 'remember' && this._proFocusRef !== this.sessionWords) {
+            const word = this.sessionWords && this.sessionWords[this.currentWordIndex];
+            if (word) this.showWord();
+        }
     }
 
     // 「看单词选释义」Pro 版是否生效：词书若显式设置了 selectProMode 则以其为准（词书独立），
@@ -14226,7 +15056,7 @@ ${example ? `- 例句：${example}` : ''}
     }
 
     // 绑定单个「学习模式」按钮的交互：单击切换选中（多选，至少保留一种）；
-    // 「看单词选释义」另支持长按 PRO_HOLD_MS 切换 Pro 版。
+    // 「看单词选释义」「记得么」另支持长按 PRO_HOLD_MS 切换各自的 Pro 版。
     // 设置弹窗的学习模式栏与结算页「换个模式」弹窗的模式栏共用此方法，两处行为完全一致。
     bindModeButton(btn, containerId) {
         const sel = '#' + containerId + ' .switch-btn.active';
@@ -14237,8 +15067,8 @@ ${example ? `- 例句：${example}` : ''}
                 return;
             }
             // Pro 模式下单击：先退回普通模式（该模式仍保持选中），再次单击才取消选中
-            if (btn.dataset.mode === 'selectOnly' && btn.classList.contains('active') && this.settings.selectProMode) {
-                this.setSelectProMode(false);
+            if (btn.classList.contains('active') && this._isModeProOn(btn.dataset.mode)) {
+                this._setModePro(btn.dataset.mode, false);
                 return;
             }
             if (btn.classList.contains('active')) {
@@ -14252,38 +15082,58 @@ ${example ? `- 例句：${example}` : ''}
                 btn.classList.add('active');
             }
         };
-        // 「看单词选释义」：长按激活 Pro（按下即开始扫入填充条，松开未满则扫回）
-        if (btn.dataset.mode === 'selectOnly') {
+        // 有 Pro 分支的模式：长按激活（按下即开始扫入填充条，松开未满则扫回）
+        if (this._modeHasProHold(btn.dataset.mode)) {
             // 扫入动画时长与 JS 计时同源（PRO_HOLD_MS），改一处即可
             btn.style.setProperty('--pro-hold-ms', PRO_HOLD_MS + 'ms');
-            btn.onpointerdown = () => this.beginSelectProHold(btn);
-            btn.onpointerup = () => this.cancelSelectProHold(btn);
-            btn.onpointerleave = () => this.cancelSelectProHold(btn);
-            btn.onpointercancel = () => this.cancelSelectProHold(btn);
+            btn.onpointerdown = () => this.beginModeProHold(btn);
+            btn.onpointerup = () => this.cancelModeProHold(btn);
+            btn.onpointerleave = () => this.cancelModeProHold(btn);
+            btn.onpointercancel = () => this.cancelModeProHold(btn);
         }
     }
 
-    // 长按「看单词选释义」激活 Pro：按下即让强调色填充层线性扫入作进度反馈，
+    // 该模式按钮是否支持长按激活 Pro（看单词选释义 / 记得么）
+    _modeHasProHold(modeValue) {
+        return modeValue === 'selectOnly' || modeValue === 'rememberOnly';
+    }
+
+    // 某模式当前的 Pro 生效态（均为全局设置项）
+    _isModeProOn(modeValue) {
+        if (modeValue === 'selectOnly') return !!this.settings.selectProMode;
+        if (modeValue === 'rememberOnly') return !!this.settings.rememberProMode;
+        return false;
+    }
+
+    // 切换某模式的 Pro 版（即时落盘）
+    _setModePro(modeValue, on) {
+        if (modeValue === 'selectOnly') this.setSelectProMode(on);
+        else if (modeValue === 'rememberOnly') this.setRememberProMode(on);
+    }
+
+    // 长按模式按钮激活其 Pro：按下即让强调色填充层线性扫入作进度反馈，
     // 满 PRO_HOLD_MS 落定为 Pro（该模式顺带选中）；中途松开则填充立刻反向缩回并放弃。
     // 交互与文字游戏选项 quick-reply-btn 一致：进度只靠填充层宽度，不切换 transition 本身。
-    beginSelectProHold(btn) {
+    beginModeProHold(btn) {
         this._proHoldJustFired = false;
-        if (this.settings.selectProMode) return; // 已是 Pro 版，长按无意义
-        this.cancelSelectProHold(btn); // 复位上一次可能残留的进度
+        if (this._isModeProOn(btn.dataset.mode)) return; // 已是 Pro 版，长按无意义
+        this.cancelModeProHold(btn); // 复位上一次可能残留的进度
         btn.classList.add('pro-holding');
         this._proHoldTimer = setTimeout(() => {
             this._proHoldTimer = null;
             this._proHoldJustFired = true; // 吞掉长按结束后补的那次 click，避免立刻又退出 Pro
             btn.classList.remove('pro-holding');
-            // 基础词典是 Pro 的硬依赖：缺失时先引导下载启用，不进入 Pro
-            if (!this.confirmBaseDictForPro()) return;
+            if (btn.dataset.mode === 'selectOnly') {
+                // 基础词典是「看单词选释义」Pro 的硬依赖：缺失时先引导下载启用，不进入 Pro
+                if (!this.confirmBaseDictForPro()) return;
+            }
             btn.classList.add('active'); // Pro 只对选中该模式时有意义，顺带选中
-            this.setSelectProMode(true);
+            this._setModePro(btn.dataset.mode, true);
         }, PRO_HOLD_MS);
     }
 
     // 松开/移出/指针取消：清掉计时并撤下填充层，宽度过渡会自动反向缩回
-    cancelSelectProHold(btn) {
+    cancelModeProHold(btn) {
         if (this._proHoldTimer) {
             clearTimeout(this._proHoldTimer);
             this._proHoldTimer = null;
@@ -14347,6 +15197,23 @@ ${example ? `- 例句：${example}` : ''}
         // 弹窗内该模式的提示文字随 Pro 状态切换（基础提升 ↔ 加强阅读 · 单词区分）
         const hint = document.getElementById('switchSelectHint');
         if (hint) hint.textContent = on ? '加强阅读 · 单词区分' : '基础提升';
+
+        // 「记得么」Pro（一目十行）：同一套按钮态
+        const rmOn = !!this.settings.rememberProMode;
+        ['rememberOnlyBtn', 'switchRememberBtn'].forEach(id => {
+            const btn = document.getElementById(id);
+            if (!btn) return;
+            btn.classList.toggle('pro-on', rmOn);
+            btn.title = rmOn
+                ? '「记得么」Pro（一目十行）已开启：单击退出 Pro，再次单击取消选择该模式'
+                : '「记得么」：单击选中/取消，长按开启 Pro（一目十行快速筛词）';
+            const proHint = btn.querySelector('.btn-pro-hint');
+            if (proHint) {
+                proHint.innerHTML = '<i class="fi-rr-refresh"></i>' + (rmOn ? '切换普通模式' : '切换Pro模式');
+            }
+        });
+        const rmHint = document.getElementById('switchRememberHint');
+        if (rmHint) rmHint.textContent = rmOn ? '一目十行 · 快速筛词' : '加强阅读 · 单词印象';
     }
 
     // 弹出「换个模式」弹窗：默认沿用当前模式（即"再来一轮同样模式"），可多选
@@ -14413,6 +15280,7 @@ ${example ? `- 例句：${example}` : ''}
                 autoNext: true,
                 autoNextTime: 1,
                 selectProMode: false, // 「看单词选释义」Pro 版：默认关闭
+                rememberProMode: false, // 「记得么」Pro 版（一目十行）：默认关闭
                 exampleFillDict: '', // 「例句填充」旧版单选字段（兼容保留）
                 exampleFillDicts: [], // 「例句填充」多选词典变量名列表：默认关闭，可多选随机取例句
                 aiApiFormat: 'openai', // AI API 格式（openai/anthropic）
@@ -14842,7 +15710,11 @@ ${example ? `- 例句：${example}` : ''}
                 console.warn(`⚠️ 在词书中找不到单词 "${wrongWord.word}"，使用错题列表中的版本`);
                 return wrongWord;
             }
-        });
+        }).filter(w => this.hasMeaning(w)); // 无有效释义的单词无法作答，不进入复习清单
+        if (reviewWords.length === 0) {
+            this.showToast('错题中缺少可练习的释义，暂时无法复习', 'warning');
+            return;
+        }
         
         // 使用包含最新统计信息的单词对象；本轮只取「每次学习数量」个，其余留待下轮
         // （留空回退全局设置；-1 表示不限、全量复习）
@@ -14917,6 +15789,21 @@ ${example ? `- 例句：${example}` : ''}
     /** 更新 SM-2 复习面板（学习数据页 + 侧边栏） */
     updateSm2Panel() {
         try {
+            // 每天首次刷新时做一次动态均衡：把近期过载的日子顺延到后面较空的日子，
+            // 避免每天复习量在 200+ 与不到 100 之间大幅波动
+            try {
+                const d = new Date();
+                const day = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+                const user = (typeof Storage.getCurrentUser === 'function') ? Storage.getCurrentUser() : null;
+                // 未登录（配置尚未加载）时不跑，避免把当天标记用掉却均衡空数据；按用户分别记日期
+                if (user) {
+                    const stamp = `wm_sm2RebalanceDay_${user}`;
+                    if (localStorage.getItem(stamp) !== day) {
+                        if (typeof Storage.rebalanceReviewSchedule === 'function') Storage.rebalanceReviewSchedule();
+                        localStorage.setItem(stamp, day);
+                    }
+                }
+            } catch (e) { /* 均衡失败不影响面板 */ }
             // 复习顺序下拉：回填当前设定（自绘触发器文字需手动同步）
             const orderSel = document.getElementById('sm2OrderSelect');
             if (orderSel) {
@@ -15785,7 +16672,7 @@ ${example ? `- 例句：${example}` : ''}
                 const book = Storage.getBook(item.bookId);
                 if (book) {
                     const wordObj = book.words.find(w => w.word === item.word);
-                    if (wordObj) {
+                    if (wordObj && this.hasMeaning(wordObj)) {
                         reviewWords.push({
                             ...wordObj,
                             _bookId: item.bookId,
@@ -15801,7 +16688,7 @@ ${example ? `- 例句：${example}` : ''}
         }
 
         if (reviewWords.length === 0) {
-            this.showToast('到期单词在词书中已不存在，请重新导入', 'warning');
+            this.showToast('到期单词缺少释义或已不存在，无法开始复习', 'warning');
             return;
         }
 
@@ -16731,6 +17618,8 @@ ${example ? `- 例句：${example}` : ''}
         };
 
         document.querySelectorAll('.fav-target-wrap').forEach(wrap => {
+            // 「不再学习」按钮也复用了 fav-target-wrap 结构，但走 initBookTargetHover 的词书逻辑
+            if (wrap.dataset.bookTarget === '1') return;
             const btn = wrap.querySelector('.fav-target-btn');
             const menu = wrap.querySelector('.fav-target-menu');
             const label = btn && btn.querySelector('span');
@@ -16821,6 +17710,171 @@ ${example ? `- 例句：${example}` : ''}
                 if (!fid || fid === curId()) return;
                 this.toggleFavorite(fid);
                 syncStar(fid);
+            });
+        });
+    }
+
+    // 「不再学习」按钮悬浮切换词单：环首为默认项（当前词单不再学习），其余为可移入的其他词单。
+    // 结构与交互复用收藏按钮（fav-target-wrap），滚轮上下循环切换，点击按钮/菜单项执行。
+    initBookTargetHover() {
+        if (this._bookTargetHoverInited) return;
+        this._bookTargetHoverInited = true;
+        const DEFAULT_ID = '__too_easy__';
+        // 默认项随当前词状态变化：未标记=「不再学习」，已标记=「恢复学习」
+        const defaultName = () => (this._tooEasyRestoreMode ? '恢复学习' : '不再学习');
+        const defaultIcon = () => (this._tooEasyRestoreMode ? 'fi-rr-undo' : 'fi-rr-ban');
+        let ring = [];
+        let hoverIdx = 0;
+        let menuSeq = 0;
+        let labelSeq = 0;
+        const curId = () => (ring[hoverIdx] ? ring[hoverIdx].id : DEFAULT_ID);
+        const curName = () => (ring[hoverIdx] ? ring[hoverIdx].name : defaultName());
+
+        // 邻近1 = 指针后第1个，邻近2 = 指针后第2个（项数不足时自动跳过）
+        const othersHtml = () => {
+            const out = [];
+            for (let k = 1; k < ring.length && out.length < 2; k++) {
+                const it = ring[(hoverIdx + k) % ring.length];
+                if (it && it.id !== curId()) {
+                    out.push(
+                        `<div class="fav-target-opt" data-bid="${this.escapeHtml(it.id)}">` +
+                        `<i class="${it.id === DEFAULT_ID ? defaultIcon() : 'fi-rr-books'} fav-target-star"></i>` +
+                        this.escapeHtml(it.name) +
+                        `</div>`
+                    );
+                }
+            }
+            return out.join('');
+        };
+
+        // 菜单滚动：阶段1旧条目朝滚动方向甩出 → 阶段2换新条目自反方向流入
+        const rollMenu = (menu, dir) => {
+            const newHtml = othersHtml();
+            const seq = ++menuSeq;
+            const prevHtml = menu.innerHTML;
+            menu.classList.remove('roll-up', 'roll-down', 'roll-up-in', 'roll-down-in');
+            if (!dir) { menu.innerHTML = newHtml; return; }
+            menu.innerHTML = prevHtml;
+            void menu.offsetWidth;
+            menu.classList.add(dir === 'up' ? 'roll-up' : 'roll-down');
+            setTimeout(() => {
+                if (seq !== menuSeq) return;
+                menu.classList.remove('roll-up', 'roll-down');
+                menu.innerHTML = newHtml;
+                void menu.offsetWidth;
+                menu.classList.add(dir === 'up' ? 'roll-up-in' : 'roll-down-in');
+            }, 110);
+        };
+
+        // 按钮内文案滚动：旧名朝滚动方向甩出，新名自反方向流入
+        const rollLabel = (label, dir) => {
+            const newText = curName();
+            const inEl = label.querySelector('.fav-lbl-in');
+            const oldText = label.classList.contains('fav-lbl-anim') && inEl ? inEl.textContent : label.textContent;
+            if (oldText === newText) return;
+            const seq = ++labelSeq;
+            const d = dir === 'up' ? 'up' : 'down';
+            label.classList.add('fav-lbl-anim');
+            label.innerHTML =
+                `<span class="fav-lbl-out fav-lbl-out-${d}">${this.escapeHtml(oldText)}</span>` +
+                `<span class="fav-lbl-in fav-lbl-in-${d}">${this.escapeHtml(newText)}</span>`;
+            setTimeout(() => {
+                if (seq !== labelSeq) return;
+                label.classList.remove('fav-lbl-anim');
+                if (this._bookTargetHoverId === curId()) label.textContent = newText;
+            }, 260);
+        };
+
+        document.querySelectorAll('.book-target-wrap').forEach(wrap => {
+            const btn = wrap.querySelector('.fav-target-btn');
+            const menu = wrap.querySelector('.fav-target-menu');
+            const label = btn && btn.querySelector('span');
+            const icon = btn && btn.querySelector('i');
+            if (!btn || !menu || !label) return;
+
+            // 图标随选中项切换：默认项按「不再学习 / 恢复学习」显示，其他词单用词书图标
+            const syncIcon = (id) => {
+                if (icon) icon.className = (id && id !== DEFAULT_ID) ? 'fi-rr-books' : defaultIcon();
+                btn.title = (id && id !== DEFAULT_ID)
+                    ? `移到「${curName()}」练习`
+                    : (this._tooEasyRestoreMode
+                        ? '恢复该词的学习'
+                        : '默认当前词单不再学习，滚轮可移到其他词单');
+            };
+
+            let leaveTimer = null;
+            const reset = () => {
+                if (leaveTimer) { clearTimeout(leaveTimer); leaveTimer = null; }
+                labelSeq++;
+                menuSeq++;
+                ring = [];
+                hoverIdx = 0;
+                this._bookTargetHoverId = null;
+                this._bookTargetReset = null;
+                label.classList.remove('fav-lbl-anim');
+                label.textContent = defaultName();
+                label.style.minWidth = '';
+                label.style.textAlign = '';
+                syncIcon(null);
+            };
+
+            // 悬浮进入：默认项在首位，其后为除当前词单外的其他用户词单
+            const onEnter = () => {
+                if (leaveTimer) { clearTimeout(leaveTimer); leaveTimer = null; }
+                if (ring.length && this._bookTargetHoverId) return; // 抖动重入：保留滚动位置
+                const word = this.sessionWords && this.sessionWords[this.currentWordIndex];
+                const fromId = word && (word._bookId || (this.currentBook && this.currentBook.id));
+                const books = Storage.loadBooks().filter(b => b && b.id && b.id !== fromId);
+                ring = [{ id: DEFAULT_ID, name: defaultName() }]
+                    .concat(books.map(b => ({ id: b.id, name: b.name || '未命名词单' })));
+                hoverIdx = 0;
+                labelSeq++;
+                menuSeq++;
+                this._bookTargetHoverId = DEFAULT_ID;
+                this._bookTargetReset = reset;
+                label.classList.remove('fav-lbl-anim');
+                label.textContent = defaultName();
+                // 锁定按钮宽度为最宽名称，滚动换名不再抖宽引发误移出
+                const meas = document.createElement('span');
+                meas.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden;white-space:nowrap;';
+                btn.appendChild(meas);
+                let maxW = 0;
+                ring.forEach(it => { meas.textContent = it.name || ''; maxW = Math.max(maxW, meas.offsetWidth); });
+                meas.remove();
+                label.style.minWidth = Math.ceil(maxW) + 'px';
+                label.style.textAlign = 'center';
+                syncIcon(DEFAULT_ID);
+                rollMenu(menu, null);
+            };
+            wrap.addEventListener('mouseenter', onEnter);
+            wrap.addEventListener('mouseleave', () => {
+                if (leaveTimer) clearTimeout(leaveTimer);
+                leaveTimer = setTimeout(reset, 80);
+            });
+
+            // 滚轮循环切换：下滚前进1位、上滚后退1位（与收藏词单交互一致）
+            wrap.addEventListener('wheel', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (ring.length < 2 || !this._bookTargetHoverId) return;
+                const step = e.deltaY > 0 ? 1 : -1;
+                const dir = step > 0 ? 'up' : 'down';
+                hoverIdx = (hoverIdx + step + ring.length) % ring.length;
+                this._bookTargetHoverId = curId();
+                rollMenu(menu, dir);
+                rollLabel(label, dir);
+                syncIcon(curId());
+            }, { passive: false });
+
+            // 点击浮出的词单：直接移词到该词单（默认项按当前状态执行不再学习/恢复学习）
+            menu.addEventListener('click', (e) => {
+                const opt = e.target.closest('.fav-target-opt');
+                if (!opt) return;
+                const bid = opt.dataset.bid;
+                if (!bid) return;
+                reset();
+                if (bid === DEFAULT_ID) this._handleTooEasyDefaultAction();
+                else this.moveWordToBook(bid);
             });
         });
     }
@@ -18403,6 +19457,7 @@ ${example ? `- 例句：${example}` : ''}
         this.wordResults = [];
         this.wordFirstResults = [];
         this.wordWrongOptions = []; // 重置每题选错选项记录
+        this._sessionWindowEnd = undefined; // 收藏词单练习不按窗口推进书签
         this._answerRecords = []; // 重置本轮每词耗时记录（结算页散点图）
         this.startTime = Date.now();
         this.showScreen('learningScreen');
@@ -18507,6 +19562,7 @@ ${example ? `- 例句：${example}` : ''}
             this.wordResults = [];
             this.wordFirstResults = [];
             this.wordWrongOptions = []; // 重置每题选错选项记录
+            this._sessionWindowEnd = undefined; // 收藏词单练习不按窗口推进书签
             this._answerRecords = []; // 重置本轮每词耗时记录（结算页散点图）
             this.startTime = Date.now();
             this.showScreen('learningScreen');
@@ -18615,6 +19671,7 @@ ${example ? `- 例句：${example}` : ''}
         this.wordFirstResults = []; // 重置每个单词的首次答题结果记录
         this.wordWrongOptions = []; // 重置每题选错选项记录
         this.sessionStartIndex = startIndex; // 记录本次学习开始的索引
+        this._sessionWindowEnd = endIndex; // 本次窗口结束下标（Pro 浏览完成时据此推进书签）
         this.isReviewMode = false; // 标记是否为复习模式
         this._isSm2Review = false;
         this._answerDurations = []; // 重置答题耗时统计
@@ -21295,6 +22352,68 @@ ${example ? `- 例句：${example}` : ''}
         });
     }
 
+    // 当前会话的「太简单」黑名单（按 sessionWords 引用缓存，避免每题都整份解析配置）
+    _ensureTooEasySet() {
+        if (!this._tooEasyCache || this._tooEasyCacheRef !== this.sessionWords) {
+            this._tooEasyCache = Storage.loadTooEasySet();
+            this._tooEasyCacheRef = this.sessionWords;
+        }
+        return this._tooEasyCache;
+    }
+
+    // 当前词在所属词单里的黑名单键
+    _tooEasyKeyForWord(word) {
+        const bookId = word && (word._bookId || (this.currentBook && this.currentBook.id));
+        if (!word || !bookId || !word.word) return '';
+        return `${bookId}:${word.word}`;
+    }
+
+    // 当前词在所属词单里是否已被「不再学习」标记
+    _isWordTooEasy(word) {
+        const key = this._tooEasyKeyForWord(word);
+        return !!(key && this._ensureTooEasySet().has(key));
+    }
+
+    // 标记/撤销后同步内存缓存（存在时）：按词形清理所有副本键，再写入当前键
+    _updateTooEasyCache(bookId, wordText, tooEasy) {
+        if (!this._tooEasyCache) return;
+        const norm = String(wordText || '').trim().toLowerCase();
+        Array.from(this._tooEasyCache).forEach(k => {
+            const at = k.indexOf(':');
+            if (at >= 0 && k.slice(at + 1).trim().toLowerCase() === norm) this._tooEasyCache.delete(k);
+        });
+        if (tooEasy) this._tooEasyCache.add(`${bookId}:${wordText}`);
+    }
+
+    // 三个模式的「不再学习 / 恢复学习」按钮状态同步：当前词已标记时显示「恢复学习」
+    updateTooEasyButtonState(word) {
+        const tooEasy = this._isWordTooEasy(word);
+        this._tooEasyRestoreMode = tooEasy;
+        // 悬浮中的滚动清单按新状态重置，避免仍显示旧文案/旧默认项
+        if (typeof this._bookTargetReset === 'function') this._bookTargetReset();
+        ['tooEasyBtn1', 'tooEasyBtn2', 'tooEasyBtn3'].forEach(id => {
+            const btn = document.getElementById(id);
+            if (!btn) return;
+            const icon = btn.querySelector('i');
+            if (icon) icon.className = tooEasy ? 'fi-rr-undo' : 'fi-rr-ban';
+            const label = btn.querySelector('span');
+            if (label) {
+                label.classList.remove('fav-lbl-anim');
+                label.textContent = tooEasy ? '恢复学习' : '不再学习';
+                label.style.minWidth = '';
+                label.style.textAlign = '';
+            }
+            btn.title = tooEasy ? '恢复该词的学习' : '默认当前词单不再学习，滚轮可移到其他词单';
+        });
+    }
+
+    // 默认项动作：未标记 → 不再学习；已标记 → 恢复学习
+    _handleTooEasyDefaultAction() {
+        const word = this.sessionWords && this.sessionWords[this.currentWordIndex];
+        if (this._isWordTooEasy(word)) this.restoreWordLearning();
+        else this.markWordTooEasy();
+    }
+
     //「太简单」：标记为不再复习，并直接跳到下一题（不计入答题结果）
     markWordTooEasy() {
         const word = this.sessionWords[this.currentWordIndex];
@@ -21303,12 +22422,136 @@ ${example ? `- 例句：${example}` : ''}
         if (!bookId) return;
 
         Storage.markWordTooEasy(bookId, word.word);
+        this._updateTooEasyCache(bookId, word.word, true);
+        // 立刻从本轮复习范围移出：即使此前答错，也不再进入复习轮
+        const mi = this._curMasterIndex();
+        if (mi >= 0) {
+            if (!this._tooEasyExcluded) this._tooEasyExcluded = new Set();
+            this._tooEasyExcluded.add(mi);
+            if (this._roundStatus && mi < this._roundStatus.length) this._roundStatus[mi] = 'excluded';
+        }
         this.updateSm2Panel(); // 刷新侧边栏待复习数量与列表
 
         this.clearFocus();
-        this.showToast(`「${word.word}」太简单，不再复习`, 'success');
+        this.showToast(`「${word.word}」太简单，不再学习`, 'success');
 
         // 该操作不属于作答：清掉本题起始时间，避免这段时长被计入平均答题速度
+        this._wordStartT = null;
+
+        this.nextWord();
+    }
+
+    // 恢复学习：撤销「不再学习」标记，当前词重新可练（停留本题，不自动跳题）
+    restoreWordLearning() {
+        const word = this.sessionWords && this.sessionWords[this.currentWordIndex];
+        if (!word) return;
+        const bookId = word._bookId || (this.currentBook && this.currentBook.id);
+        if (!bookId) return;
+
+        Storage.unmarkWordTooEasy(bookId, word.word);
+        this._updateTooEasyCache(bookId, word.word, false);
+        // 撤销后该词重新回到本轮：解除复习排除，进度段恢复为未答状态（下次作答后正常着色）
+        const mi = this._curMasterIndex();
+        if (mi >= 0) {
+            if (this._tooEasyExcluded) this._tooEasyExcluded.delete(mi);
+            if (this._roundStatus && mi < this._roundStatus.length && this._roundStatus[mi] === 'excluded') {
+                this._roundStatus[mi] = null;
+            }
+        }
+        this.updateSm2Panel();
+        this.showToast(`「${word.word}」已恢复学习`, 'success');
+        this.updateTooEasyButtonState(word);
+    }
+
+    //「不再学习」按钮：默认项按当前状态执行；悬浮滚轮选中其他词单时把单词移到该词单
+    handleTooEasyClick() {
+        const targetId = this._bookTargetHoverId;
+        const reset = this._bookTargetReset;
+        if (reset) reset();
+        if (targetId && targetId !== '__too_easy__') {
+            this.moveWordToBook(targetId);
+            return;
+        }
+        this._handleTooEasyDefaultAction();
+    }
+
+    // 把当前单词移到目标词单学习：目标词单加入该词，当前词单按「不再学习」处理
+    moveWordToBook(targetBookId) {
+        const word = this.sessionWords && this.sessionWords[this.currentWordIndex];
+        const fromBookId = word && (word._bookId || (this.currentBook && this.currentBook.id));
+        if (!word || !fromBookId || !targetBookId || targetBookId === fromBookId) return;
+
+        const books = Storage.loadBooks();
+        const target = books.find(b => b.id === targetBookId);
+        if (!target) {
+            this.showToast('目标词单不存在，无法移动', 'error');
+            return;
+        }
+
+        const norm = s => String(s == null ? '' : s).trim().toLowerCase();
+        const sameWord = (k) => {
+            const at = k.indexOf(':');
+            return at >= 0 && norm(k.slice(at + 1)) === norm(word.word);
+        };
+
+        // markWordTooEasy 会把所有词单里的同词副本一并拉黑，先记下各副本原有状态供后续还原
+        const before = Storage.loadAllMemory();
+        const prev = {};
+        Object.keys(before).forEach(k => {
+            if (!sameWord(k)) return;
+            prev[k] = {
+                blacklist: !!(before[k] && before[k].blacklist),
+                nextReviewDate: (before[k] && before[k].nextReviewDate) || null
+            };
+        });
+
+        // 目标词单加入该词（已有则跳过），并补进顺序表，确保后续练习能排到它
+        const targetWords = Array.isArray(target.words) ? target.words : [];
+        const oldTargetLen = targetWords.length;
+        const exists = targetWords.some(w => w && norm(w.word) === norm(word.word));
+        if (!exists) {
+            const clone = { ...word };
+            ['originalIndex', '_bookId', '_wordIndex', '_sourceBookId', '_sourceWordIndex', '_originalWord'].forEach(k => delete clone[k]);
+            targetWords.push(clone);
+            target.words = targetWords;
+            if (!target.progress) target.progress = { currentIndex: 0, learned: [], correct: [], wrong: [], sequence: [] };
+            const tseq = target.progress.sequence;
+            // 顺序表与旧词数一一对应时追加新索引；为空则留给下次练习重新生成
+            if (Array.isArray(tseq) && tseq.length === oldTargetLen) tseq.push(oldTargetLen);
+            // 先落盘目标词单，下面 markWordTooEasy 才能为它建立记忆键
+            Storage.updateBook(targetBookId, target);
+        }
+
+        // 当前词单标记为不再学习
+        Storage.markWordTooEasy(fromBookId, word.word);
+        this._updateTooEasyCache(fromBookId, word.word, true);
+
+        // 仅保留当前词单的黑名单：目标词单解除，其余词单恢复各自原状态
+        const map = Storage.loadAllMemory();
+        Object.keys(map).forEach(k => {
+            if (!sameWord(k)) return;
+            const m = map[k];
+            if (!m) return;
+            const at = k.indexOf(':');
+            const bookPart = k.slice(0, at); // 按 key 里的词书 id 比对，兼容大小写不同的词形
+            if (bookPart === targetBookId) {
+                m.blacklist = false;
+                m.nextReviewDate = null;
+            } else if (bookPart !== fromBookId) {
+                const p = prev[k];
+                m.blacklist = p ? p.blacklist : false;
+                m.nextReviewDate = p ? p.nextReviewDate : null;
+            } else {
+                m.blacklist = true;
+                m.nextReviewDate = null;
+            }
+        });
+
+        Storage.saveAllMemory(map);
+
+        this.updateSm2Panel();
+        this.clearFocus();
+        this.showToast(`「${word.word}」已移到「${target.name || '未命名词单'}」练习`, 'success');
         this._wordStartT = null;
 
         this.nextWord();

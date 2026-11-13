@@ -80,6 +80,8 @@
     --border-color: #3A3F4B;
     --hover-bg: #3A3F4B;
     --primary-light: #2d4443;
+    --primary-deep: #c0d3d2;
+
     /* 散点图象限底色：右上「快而准」同样走主色浅底（深色主色 #2d4443），与浅色模式语义一致 */
     --scatter-quad-tr: var(--primary-light);
     --scatter-quad-bl: #2A3346;
@@ -3550,6 +3552,12 @@ body.nebula-word-themed .nebula-card {
     background: var(--border-color); /* 未答：灰色 */
 }
 
+/* 「不再学习」移出的词：弱化灰色，表示本轮跳过、不再进入复习轮 */
+.progress-segment.excluded {
+    background: var(--text-tertiary);
+    opacity: 0.45;
+}
+
 @keyframes pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.6; }
@@ -4612,6 +4620,14 @@ body.nebula-word-themed .nebula-card {
 /* 例句回填中拼错的字母：与主拼写区域一致用错误色 */
 .example-blank-visible .wrong {
     color: var(--error);
+}
+
+/* 拼写例句里的变形后缀（-s / -ed / -ing）：与回填字母同用正文色，
+   保证整词颜色一致，不随例句的辅助灰色变浅 */
+.example-inflection {
+    color: var(--text-primary);
+    font-style: inherit;
+    font-weight: inherit;
 }
 
 /* 答错时显示的例句容器 */
@@ -11867,7 +11883,9 @@ body.spell-cursor-on.spell-typing .letter-slot.active {
 
 /* Pro 已开启且该模式处于选中态：填充保持铺满 */
 #selectOnlyBtn.active.pro-on .btn-pro-fill,
-#switchSelectBtn.active.pro-on .btn-pro-fill { width: 100%; }
+#switchSelectBtn.active.pro-on .btn-pro-fill,
+#rememberOnlyBtn.active.pro-on .btn-pro-fill,
+#switchRememberBtn.active.pro-on .btn-pro-fill { width: 100%; }
 
 /* 常态文案与悬停提示：同一位置叠放，靠透明度互换 */
 .pro-holdable .btn-label,
@@ -11897,7 +11915,11 @@ body.spell-cursor-on.spell-typing .letter-slot.active {
 #selectOnlyBtn.active.pro-on,
 #selectOnlyBtn.active.pro-on:hover,
 #switchSelectBtn.active.pro-on,
-#switchSelectBtn.active.pro-on:hover { color: #fff; }
+#switchSelectBtn.active.pro-on:hover,
+#rememberOnlyBtn.active.pro-on,
+#rememberOnlyBtn.active.pro-on:hover,
+#switchRememberBtn.active.pro-on,
+#switchRememberBtn.active.pro-on:hover { color: #fff; }
 
 /* PRO 角标：primary-light 色块贴按钮右上角，待填充扫满后淡入 */
 .pro-holdable .btn-pro-corner {
@@ -11920,11 +11942,323 @@ body.spell-cursor-on.spell-typing .letter-slot.active {
 }
 
 #selectOnlyBtn.active.pro-on .btn-pro-corner,
-#switchSelectBtn.active.pro-on .btn-pro-corner { opacity: 1; }
+#switchSelectBtn.active.pro-on .btn-pro-corner,
+#rememberOnlyBtn.active.pro-on .btn-pro-corner,
+#switchRememberBtn.active.pro-on .btn-pro-corner { opacity: 1; }
 
 /* 深色模式：--primary-light 偏暗，角标文字改用亮色保证对比度 */
 [data-theme="dark"] .pro-holdable .btn-pro-corner {
     color: var(--text-primary);
+}
+
+/* ===== 记得么 Pro「一目十行」：一屏多词快速浏览筛选 ===== */
+/* Pro 浏览时练习卡使用更高的默认高度（800px），一屏容纳更多小卡；
+   其他模式仍沿用 .word-card 的 670px 最小高 */
+#wordCard:has(.mode-remember-pro:not(.hidden)) {
+    min-height: 800px;
+}
+
+.mode-remember-pro {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 4px 2px;
+    /* 撑满练习卡内容区（.word-card 800 - 上下内边距 4rem），
+       让「不熟悉」与翻页按钮始终贴在卡片底部，而不是紧跟网格高度浮动 */
+    min-height: calc(800px - 4rem);
+}
+
+/* 网格：列宽按本页最长单词自适应（见 JS _applyRmProColumns），长词页自动减少列数。
+   不做滚动：每页词数由 JS 按可用高度算好（见 _calcRmProPageSize），翻页切换 */
+.rmpro-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+    gap: 8px;
+    padding: 2px;
+}
+
+/* 单词小卡：未展开时单词在卡片正中心；展开后「单词 + 释义」整体仍居中，
+   由释义行数决定整组高度，单词随之动态上浮（1 行微上浮，3 行上浮最多） */
+.rmpro-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 88px;
+    padding: 8px 9px;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--text-primary);
+    font-family: inherit;
+    text-align: center;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease,
+        background 0.18s ease;
+}
+
+.rmpro-card:hover {
+    border-color: var(--primary-color);
+    box-shadow: var(--shadow-sm);
+    transform: translateY(-1px);
+}
+
+.rmpro-card:active { transform: translateY(0); }
+
+/* 长按标记「不熟」的微读条：按住时底部细线线性扫入、卡片轻微着色；
+   未满时长松开则快速回缩（基础过渡 0.16s，按住时才用 --rmpro-hold-ms） */
+.rmpro-card::after {
+    content: '';
+    position: absolute;
+    left: 7px;
+    right: 7px;
+    bottom: 5px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--primary-color);
+    transform: scaleX(0);
+    transform-origin: left center;
+    opacity: 0;
+    pointer-events: none;
+    transition: transform 0.16s ease-out, opacity 0.16s ease-out;
+}
+
+.rmpro-card.is-holding {
+    border-color: var(--primary-color);
+    background: color-mix(in srgb, var(--primary-color) 7%, var(--surface));
+}
+
+.rmpro-card.is-holding::after {
+    opacity: 0.85;
+    transform: scaleX(1);
+    transition-duration: var(--rmpro-hold-ms, 550ms);
+    transition-timing-function: linear;
+}
+
+.rmpro-word {
+    font-size: 0.9rem;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--primary-hover);
+    /* 长单词不折行：整词单行显示，列宽由 JS 按本页最长词计算 */
+    white-space: nowrap;
+}
+
+/* 深色模式：深色主色偏暗，单词改用提亮的 primary-deep 保证可读 */
+[data-theme="dark"] .rmpro-word { color: var(--primary-deep); }
+
+/* 释义区：参与居中排版。收起时高度 0；展开时按实际行数撑开，
+   「单词 + 释义」整组重新居中 → 单词上浮距离自动随释义行数变化 */
+.rmpro-extra {
+    width: 100%;
+    max-height: 0;
+    margin-top: 0;
+    overflow: hidden;
+    opacity: 0;
+    transition: max-height 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
+        margin-top 0.24s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.18s ease;
+}
+
+.rmpro-card.is-revealed .rmpro-extra {
+    max-height: 48px;
+    margin-top: 4px;
+    opacity: 1;
+}
+
+.rmpro-mean {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    font-size: 0.72rem;
+    line-height: 1.35;
+    color: var(--text-secondary);
+    word-break: break-word;
+}
+
+.rmpro-card.is-revealed .rmpro-mean { color: var(--primary-color); }
+
+/* 不熟标记：右上角实心警示图标（无底色，仅 warning 着色） */
+.rmpro-flag {
+    position: absolute;
+    top: 3px;
+    right: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    color: var(--warning);
+    font-size: 0.8rem;
+    line-height: 1;
+    opacity: 0;
+    transform: scale(0.7);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    pointer-events: none;
+}
+
+.rmpro-card.is-unknown {
+    border-color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+}
+
+.rmpro-card.is-unknown .rmpro-flag {
+    opacity: 1;
+    transform: scale(1);
+}
+
+/* 标记「不熟」后：单词与释义统一改为 warning 色（覆盖展开态的绿色释义） */
+.rmpro-card.is-unknown .rmpro-word,
+.rmpro-card.is-unknown .rmpro-mean {
+    color: var(--warning);
+}
+
+/* 底部区：不熟悉列表 + 翻页，margin-top:auto 把它压到卡片底部 */
+.rmpro-bottom {
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+    margin-top: auto;
+}
+
+/* 不熟悉词列表：始终保留固定高度占位（无选中时留白），
+   标记后就在这块空白里显示标签，避免撑高 word-card */
+.rmpro-unknown {
+    display: flex;
+    flex-direction: column;
+    height: 122px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border-color);
+}
+
+.rmpro-unknown-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 12px;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+}
+
+.rmpro-unknown-count {
+    padding: 0 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--warning) 14%, transparent);
+    color: var(--warning);
+    font-weight: 600;
+}
+
+.rmpro-unknown-list {
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    gap: 6px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+/* 与「阅读联想记忆」关键词标签（.keyword-tag）同款胶囊：
+   无边框、圆角全包、浅灰底深色字，深浅主题各自取中性灰 */
+.rmpro-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    padding: 0.4rem 0.55rem;
+    padding-left: 1rem;
+    border: none;
+    border-radius: var(--radius-full);
+    background: var(--hover-bg);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+}
+
+/* 删除按钮：与 .keyword-remove 同一套「×」交互，改用 warning 主题色 */
+.rmpro-chip-remove {
+    background: none;
+    border: none;
+    color: var(--warning);
+    font-size: 1.2rem;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0;
+    width: 20px;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    transition: all var(--transition-fast);
+}
+
+.rmpro-chip-remove:hover {
+    background: var(--warning);
+    color: white;
+}
+
+.rmpro-foot {
+    position: relative;
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+/* 页码：始终位于翻页栏正中心（两侧按钮宽度不一致也不偏移） */
+.rmpro-page-info {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+}
+
+.rmpro-nav-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-width: 108px;
+}
+
+.rmpro-nav-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+/* 移动端：收窄卡片、降低网格高度，保证一屏仍可快速扫词 */
+@media (max-width: 768px) {
+    /* 卡片高度由 .word-card 的 68vh 决定：Pro 面板撑满，底部区同样贴底 */
+    .mode-remember-pro {
+        flex: 1;
+        min-height: 0;
+    }
+
+    .rmpro-grid {
+        grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
+        gap: 6px;
+    }
+
+    .rmpro-card {
+        min-height: 82px;
+        padding: 7px 6px;
+    }
+
+    /* 移动端卡片更矮：占位高度相应压缩，但同样保持恒定 */
+    .rmpro-unknown { height: 108px; }
+
+    .rmpro-word { font-size: 0.82rem; }
+    .rmpro-card.is-revealed .rmpro-extra { max-height: 46px; }
+    .rmpro-mean { font-size: 0.68rem; }
 }
 
 /* ===== 整轮结束「换个模式」弹窗：模式选择栏（与设置栏同款 switch-buttons）+ 各模式提示 ===== */

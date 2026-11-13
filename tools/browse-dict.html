@@ -428,6 +428,28 @@
   body.dark-mode .thesaurus-html .th-ref-w { color: #5fb3af; }
   body.dark-mode .thesaurus-html .th-pos,
   body.dark-mode .thesaurus-html .th-usage { color: #8a9099; }
+  /* 牛津同义词「另见词条」详情块：灰底圆角，视觉对齐「我的笔记·其他笔记」 */
+  .thesaurus-see-also {
+    margin: 14px 0 4px;
+    padding: 8px 12px;
+    background: #f1f3f5;
+    border-radius: 20px;
+  }
+  body.dark-mode .thesaurus-see-also { background: #33383f; }
+  .thesaurus-see-also-head {
+    margin-bottom: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #7a808a;
+  }
+  body.dark-mode .thesaurus-see-also-head { color: #9aa0a8; }
+  .thesaurus-see-also-head .th-ref-arrow { color: #4a9d9a; margin-right: 4px; }
+  body.dark-mode .thesaurus-see-also-head .th-ref-arrow { color: #5fb3af; }
+  .thesaurus-see-also-head .th-ref-w { color: #4a9d9a; font-weight: 700; margin: 0 2px; }
+  body.dark-mode .thesaurus-see-also-head .th-ref-w { color: #5fb3af; }
+  .thesaurus-see-also-head .thesaurus-see-also-pos { font-size: 11px; color: #8a8f98; margin-left: 2px; }
+  body.dark-mode .thesaurus-see-also-head .thesaurus-see-also-pos { color: #8a9099; }
+  .thesaurus-see-also .thesaurus-html { margin: 0; font-size: 13px; }
   .redirect-note { font-size: 12px; color: #888; background: #f5f5f5; padding: 4px 10px; border-radius: 4px; margin: 6px 0; }
   /* 基础词典补充信息块（形近词等非本词典词条在"查不到"提示下方展示） */
   .base-dict { margin-top: 10px; padding: 10px 12px; border: 1px solid #e4e6ea; border-radius: 8px; background: #f8f9fb; }
@@ -1631,6 +1653,82 @@ if (typeof window.define !== 'function') {
     return thRewriteBlocks(thRewriteBlocks(html, 'JX'), 'GZ');
   }
 
+  // 牛津同义词「另见词条」详情：把 ↳另见词条 目标词的词条正文就地插到对应义项下方
+  // （紧跟该义项的同义词/参阅行），而不是全部堆到词条末尾。
+  // 只展开一层，目标词条内部若还有另见引用不再继续递归，避免互相引用的词条无限嵌套。
+  function inlineThesaurusSeeAlso(varName, entryHtml, selfTarget) {
+    const d = DICTS[varName];
+    if (!d || !d.data) return entryHtml;
+    const seen = new Set();
+    if (selfTarget) seen.add(String(selfTarget).trim().toLowerCase());
+    const MAX = 3; // 展开过多会把页面撑得过长，超出部分仍保留上方原有的「↳另见词条」行
+    let expanded = 0;
+
+    function buildBlock(w, pos) {
+      const key = resolveRedirect(varName, w);
+      let entry = d.data[key] != null ? d.data[key] : d.data[w];
+      if (entry == null) entry = d.data[String(w).toLowerCase()];
+      if (entry == null) return '';
+      let inner;
+      if (entry && typeof entry === 'object') {
+        inner = '<div class="collins-html lite-html">' + renderLiteEntry(entry) + '</div>';
+      } else if (/<[a-z]/i.test(String(entry))) {
+        inner = '<div class="collins-html thesaurus-html">' +
+          beautifyThesaurusHtml(renderDictHtml(String(entry), varName)) + '</div>';
+      } else {
+        inner = '<div class="raw">' + toText(entry) + '</div>';
+      }
+      return '<div class="thesaurus-see-also">' +
+        '<div class="thesaurus-see-also-head"><span class="th-ref-arrow">↳</span>另见词条<span class="th-ref-w">' + esc(w) + '</span>' +
+        (pos ? '<span class="thesaurus-see-also-pos">' + esc(pos) + '</span>' : '') +
+        '</div>' +
+        inner +
+        '</div>';
+    }
+
+    // 逐块扫描义项行（.JX 义项/参阅）与同义词行（.GZ），遇到另见引用就在该块之后插入展开块，
+    // 这样每个另见词条都紧贴它所属的释义，保持原文顺序
+    let out = '', i = 0;
+    while (true) {
+      const g = entryHtml.indexOf('<span class="GZ">', i);
+      const j = entryHtml.indexOf('<span class="JX">', i);
+      let cls = '', s = -1;
+      if (g >= 0 && (j < 0 || g < j)) { cls = 'GZ'; s = g; }
+      else if (j >= 0) { cls = 'JX'; s = j; }
+      if (s < 0) { out += entryHtml.slice(i); break; }
+
+      out += entryHtml.slice(i, s);
+      const open = '<span class="' + cls + '">';
+      const start = s + open.length;
+      let k = start, depth = 1;
+      while (depth > 0) {
+        const a = entryHtml.indexOf('<span', k);
+        const b = entryHtml.indexOf('</span>', k);
+        if (b < 0) { k = entryHtml.length; break; }
+        if (a >= 0 && a < b) { depth++; k = a + 5; } else { depth--; k = b + 7; }
+      }
+      const inner = entryHtml.slice(start, k - 7);
+      out += open + inner + '</span>';
+
+      if (expanded < MAX) {
+        const re = /<span class="th-ref-w">([^<]+)<\/span>(?:<span class="th-pos">([^<]+)<\/span>)?/g;
+        let m;
+        while (expanded < MAX && (m = re.exec(inner)) !== null) {
+          const w = String(m[1] || '').replace(/<[^>]+>/g, '').trim();
+          const pos = String(m[2] || '').replace(/<[^>]+>/g, '').trim();
+          if (!w) continue;
+          const key = w.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const block = buildBlock(w, pos);
+          if (block) { out += block; expanded++; }
+        }
+      }
+      i = k;
+    }
+    return out;
+  }
+
   // ==================== Collins 词条美化（词性缩写 + 主词高亮） ====================
   // 单个词性代码 → 缩写（覆盖 collins .st 标签出现的全部码表）
   function collinsPosAbbr(code) {
@@ -2670,6 +2768,26 @@ if (typeof window.define !== 'function') {
     ingest(hostWordNotes);
     return out;
   }
+  // 精准整词匹配：命中片段前后不能紧邻字母/数字（避免 slum 命中 slump）
+  function wordHitPositions(text, kw) {
+    const lc = String(text == null ? '' : text).toLowerCase();
+    const k = String(kw == null ? '' : kw).toLowerCase();
+    const out = [];
+    if (!k) return out;
+    let pos = lc.indexOf(k);
+    while (pos >= 0) {
+      const end = pos + k.length;
+      const before = pos > 0 ? lc.charAt(pos - 1) : '';
+      const after = end < lc.length ? lc.charAt(end) : '';
+      if (!/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after)) {
+        out.push(pos);
+        pos = lc.indexOf(k, end);
+      } else {
+        pos = lc.indexOf(k, pos + 1);
+      }
+    }
+    return out;
+  }
   // 其他单词笔记：找出笔记全文包含当前词的其他词条（匹配度=关键词出现次数，同分按最近编辑倒序，最多显示 3 条）
   function relatedNotesFor(word) {
     const kw = String(word == null ? '' : word).toLowerCase().trim();
@@ -2681,9 +2799,7 @@ if (typeof window.define !== 'function') {
       const v = notes[k];
       const text = typeof v === 'string' ? v : String((v && v.text) || '');
       if (!text.trim()) return;
-      const lc = text.toLowerCase();
-      let score = 0, pos = lc.indexOf(kw);
-      while (pos >= 0) { score++; pos = lc.indexOf(kw, pos + kw.length); }
+      const score = wordHitPositions(text, kw).length;
       if (!score) return;
       out.push({
         disp: k,
@@ -2712,7 +2828,22 @@ if (typeof window.define !== 'function') {
       h.textContent = '其他笔记 [ ' + it.disp + ' ]：';
       const t = document.createElement('div');
       t.className = 'word-note-related-text';
-      t.textContent = it.text;
+      // 笔记正文中高亮匹配到的当前词（精准整词，不区分大小写，保留原文大小写）
+      const hits = wordHitPositions(it.text, word);
+      if (hits.length) {
+        const kwLen = String(word == null ? '' : word).trim().length;
+        let last = 0;
+        hits.forEach(function (pos) {
+          if (pos > last) t.appendChild(document.createTextNode(it.text.slice(last, pos)));
+          const b = document.createElement('strong');
+          b.textContent = it.text.slice(pos, pos + kwLen);
+          t.appendChild(b);
+          last = pos + kwLen;
+        });
+        if (last < it.text.length) t.appendChild(document.createTextNode(it.text.slice(last)));
+      } else {
+        t.textContent = it.text;
+      }
       item.appendChild(h);
       item.appendChild(t);
       container.appendChild(item);
@@ -2948,8 +3079,14 @@ if (typeof window.define !== 'function') {
       const isThesaurus = /class="CK"/i.test(html);
       const containerClass = isThesaurus ? 'collins-html thesaurus-html' : 'collins-html';
       let entryHtml = renderDictHtml(html, varName);
-      if (isThesaurus) entryHtml = beautifyThesaurusHtml(entryHtml);
-      body = '<div class="' + containerClass + '">' + entryHtml + '</div>';
+      if (isThesaurus) {
+        entryHtml = beautifyThesaurusHtml(entryHtml);
+        // 分支词的「↳另见词条 xxx」：把目标词详情就地插到所属义项下方（灰底圆角块）
+        entryHtml = inlineThesaurusSeeAlso(varName, entryHtml, target);
+        body = '<div class="' + containerClass + '">' + entryHtml + '</div>';
+      } else {
+        body = '<div class="' + containerClass + '">' + entryHtml + '</div>';
+      }
     } else {
       body = '<div class="raw">' + toText(html) + '</div>';
     }
