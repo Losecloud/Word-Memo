@@ -2017,15 +2017,18 @@ const Storage = {
      * @param {number} quality - 记忆质量 0-5
      * @param {object} prevMemory - 先前的记忆状态（或 null）
      * @param {number} [gainScale=1] - 该练习模式的 EF 加分权重（见 SM2_MODE_GAIN），仅缩放上升
+     * @param {number} [penaltyScale=1] - 扣分权重：长词拼错 1 处（黄色）传 0.5，扣分减半
      * @returns {object} 更新后的记忆状态
      */
-    sm2(quality, prevMemory, gainScale) {
+    sm2(quality, prevMemory, gainScale, penaltyScale) {
         const mem = prevMemory ? { ...prevMemory, history: prevMemory.history ? [...prevMemory.history] : [] } : this._defaultMemory();
 
         // 更新 EF (易变因子)：基础增量 Δ = 0.1 - (5-q)(0.08 + 0.02(5-q))
         // q=5 → +0.10，q=4 → 0，q=3 → -0.14，q=1 → -0.54
         const delta = 0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02);
-        const scale = (delta > 0 && gainScale > 0) ? gainScale : 1;
+        const scale = delta > 0
+            ? ((gainScale > 0) ? gainScale : 1)
+            : ((delta < 0 && penaltyScale > 0) ? penaltyScale : 1);
         mem.ef = mem.ef + delta * scale;
         mem.ef = Math.max(1.3, Math.min(3.0, mem.ef));
 

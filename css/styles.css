@@ -4018,6 +4018,26 @@ body.nebula-word-themed .nebula-card {
     margin-bottom: var(--spacing-sm);
 }
 
+/* 音标即发音按钮（参考牛津10简明 .phon-click）：点击朗读，悬停给淡青底反馈 */
+.word-phonetic.phonetic-clickable {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.word-phonetic.phonetic-clickable:hover {
+    color: #4a9d9a;
+    background: rgba(74, 157, 154, 0.12);
+}
+
+[data-theme="dark"] .word-phonetic.phonetic-clickable:hover {
+    color: #5fb3af;
+    background: rgba(95, 179, 175, 0.16);
+}
+
 .word-pos {
     display: inline-block;
     padding: 0.25rem 0.75rem;

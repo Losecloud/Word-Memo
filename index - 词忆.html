@@ -1840,12 +1840,6 @@
                         <!-- 模式1: 看单词选释义 -->
                         <div class="mode-select-meaning" id="modeSelectMeaning">
                             <div class="card-header">
-                                <button class="btn-icon btn-sound" id="soundBtn1">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
-                                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>
-                                    </svg>
-                                </button>
                                 <!-- 上次答题记录 -->
                                 <div class="last-word-badge" id="lastWordBadge1"></div>
                             </div>
@@ -1886,13 +1880,6 @@
                         <!-- 模式2: 看释义拼单词 -->
                         <div class="mode-spell-word hidden" id="modeSpellWord">
                             <div class="card-header">
-                                <button class="btn-icon btn-sound" id="soundBtn2">
-                                    
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
-                                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>
-                                    </svg>
-                                </button>
                                 <!-- 上次答题记录 -->
                                 <div class="last-word-badge" id="lastWordBadge2"></div>
                             </div>
@@ -1955,12 +1942,6 @@
                         <!-- 模式3: 记得么 -->
                         <div class="mode-remember hidden" id="modeRemember">
                             <div class="card-header">
-                                <button class="btn-icon btn-sound" id="soundBtn3">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
-                                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>
-                                    </svg>
-                                </button>
                                 <div class="last-word-badge" id="lastWordBadge3"></div>
                             </div>
                             <div class="word-display">
@@ -5955,6 +5936,37 @@
     })();
     </script>
     <script src="data/dict-catalog.js"></script>
+    <script>
+    // 启动前校正已安装词典的缓存名：旧版本可能把名称存成文件名/变量名占位（oaldpe10-lite / YOUCI_DICT），
+    // 这里用安装清单一次性改写 dictMetas，使设置页与查词结果都直接用正式名
+    (function () {
+        try {
+            var list = JSON.parse(localStorage.getItem('dictMetas') || '[]');
+            var cat = (window.DICT_CATALOG && window.DICT_CATALOG.dicts) || [];
+            if (!Array.isArray(list) || !cat.length) return;
+            var nk = function (s) {
+                return String(s == null ? '' : s).toLowerCase()
+                    .replace(/^.*\//, '').replace(/\.(json|js)$/i, '')
+                    .replace(/-dict$/i, '').replace(/_dict$/i, '')
+                    .replace(/[^a-z0-9]/g, '');
+            };
+            var changed = false;
+            list.forEach(function (m) {
+                if (!m) return;
+                var hit = null;
+                if (m.file) hit = cat.find(function (c) { return c && c.file && String(c.file).toLowerCase() === String(m.file).toLowerCase(); });
+                if (!hit) hit = cat.find(function (c) { return c && c.varName === m.varName; });
+                if (!hit) {
+                    var k = nk(m.name);
+                    if (k) hit = cat.find(function (c) { return c && (nk(c.varName) === k || nk(c.file) === k); });
+                }
+                var auth = hit ? (hit.label || hit.name || '') : '';
+                if (auth && m.name !== auth) { m.name = auth; changed = true; }
+            });
+            if (changed) localStorage.setItem('dictMetas', JSON.stringify(list));
+        } catch (e) { /* 忽略 */ }
+    })();
+    </script>
     <script src="lib/uicons-icons.js"></script>
     <!-- CEFR 六级色库（与 CEFR Shadow_uni/utils/colorConfig.js 共有的 4 套同名色库保持一致）：
          实际生效值由 app.js applyCefrTheme() 写入 documentElement 上的 --cefr-* 变量，
@@ -6601,6 +6613,30 @@
             const i = s.indexOf(' ');
             return i > 0 ? s.slice(0, i) : s;
         }
+        // 宿主侧权威词典名：直接用安装清单把 varName/占位名映射成正式名。
+        // 即使引擎回传的是旧名（oaldpe10-lite）或空名，这里也能纠正，不依赖引擎版本
+        function catalogDictName(varName, shown) {
+            const cat = (window.DICT_CATALOG && Array.isArray(window.DICT_CATALOG.dicts)) ? window.DICT_CATALOG.dicts : [];
+            if (!cat.length) return '';
+            const norm = (s) => String(s == null ? '' : s).toLowerCase()
+                .replace(/^.*\//, '').replace(/\.(json|js)$/i, '')
+                .replace(/-dict$/i, '').replace(/_dict$/i, '')
+                .replace(/[^a-z0-9]/g, '');
+            if (varName) {
+                let h = cat.find(c => c && c.varName === varName);
+                if (!h) {
+                    const nv = norm(varName);
+                    if (nv) h = cat.find(c => c && (norm(c.varName) === nv || norm(c.file) === nv));
+                }
+                if (h) return h.label || h.name || '';
+            }
+            const ns = norm(shown);
+            if (ns) {
+                const h = cat.find(c => c && (norm(c.varName) === ns || norm(c.file) === ns));
+                if (h) return h.label || h.name || '';
+            }
+            return '';
+        }
         function doSearch() {
             lastQueryDisp = input.value.trim(); // 展示保留用户输入的原貌
             lastQuery = normWord(lastQueryDisp); // 检索键统一小写
@@ -6715,7 +6751,14 @@
             }
             const dictEl = document.createElement('span');
             dictEl.className = 'dl-dict';
-            dictEl.textContent = dictNameCn(it.dictName || it.dict || '');
+            const dnAuth = catalogDictName(it.dict, it.dictName);
+            const dnRaw = dnAuth || it.dictName || '';
+            if (it.dictNameLoading || (!dnRaw && it.dict)) {
+                // 词典名尚未就绪：先显示加载态，绝不拿 varName（如 oaldpe10-lite）当名称
+                dictEl.textContent = '加载中…';
+            } else {
+                dictEl.textContent = dictNameCn(dnRaw);
+            }
             if (it.similar || it.reverse || it.baseFallback) {
                 // 形近词/兜底结果：中性弱化 tag
                 dictEl.classList.add('dl-dict-sim');
@@ -7564,6 +7607,14 @@
         window.setDictStatus = setDictStatus;
 
         // 引擎消息
+        // 把安装清单下发给引擎：引擎内 manifest/catalog 加载失败时，用它补齐词典正式名
+        function pushDictCatalog() {
+            try {
+                const list = (window.DICT_CATALOG && Array.isArray(window.DICT_CATALOG.dicts)) ? window.DICT_CATALOG.dicts : [];
+                if (!list.length) return;
+                frame.contentWindow.postMessage({ __dictLookup: 1, cmd: 'dict-catalog', dicts: list }, '*');
+            } catch (e) { /* 忽略 */ }
+        }
         window.addEventListener('message', function (ev) {
             const d = ev.data || {};
             if (d.__dictLookup !== 1) return;
@@ -7579,6 +7630,7 @@
                 syncTheme(); // 就绪后同步当前主题（深色/浅色）到引擎
                 pushNoteHeight(); // 就绪后下发已保存的详情笔记高度，避免重开时回落到默认高度
                 pushUserConfig(); // 就绪后下发「以文件为准」的用户配置（引擎据此读发音等基本设置）
+                pushDictCatalog(); // 就绪后下发安装清单：确保查词结果的词典来源显示正式名
                 pushSplitState(); // 就绪后下发分栏按钮的持久化状态（侧栏模式）
                 if (lastQuery) post({ cmd: 'search', q: lastQuery });
                 else if (SIDEBAR) showRecent(); // 侧栏：直接展示最近查词，保持常驻展开
@@ -8085,7 +8137,17 @@
         function getDicts() {
             const metas = lsGet('dictMetas', []).filter(m => m.varName && m.file && !hiddenVars.has(m.varName));
             const enabled = lsGet('enabledDicts', []);
-            return metas.map(m => ({ varName: m.varName, name: m.name || m.varName, enabled: enabled.indexOf(m.varName) >= 0 }));
+            // 安装清单里按文件名给出的正式名：优先于本地缓存里的旧名/文件名占位
+            const byFile = {};
+            getCatalog().forEach(c => {
+                const f = String((c && c.file) || '').toLowerCase();
+                if (f && (c.label || c.name)) byFile[f] = c.label || c.name;
+            });
+            return metas.map(m => {
+                const f = String(m.file || '').toLowerCase();
+                const auth = byFile[f] || catalogAuthName(m.varName, m.file, m.name);
+                return { varName: m.varName, name: auth || m.name || m.varName, enabled: enabled.indexOf(m.varName) >= 0 };
+            });
         }
         function getPreferred() { try { return localStorage.getItem('browseDictCur') || null; } catch (e) { return null; } }
         // 词典安装清单（data/dict-catalog.js，与 AI 工坊「词典」区同源）：可下载词典的数据来源
@@ -8097,12 +8159,38 @@
         function getDictMeta(varName) {
             return lsGet('dictMetas', []).find(m => m && m.varName === varName) || null;
         }
+        // 宿主侧权威名：catalog 是页面直接加载的安装清单（不受引擎/清单加载失败影响），
+        // 先按文件名匹配，再按 varName 匹配；用于纠正引擎广播里残留的文件名占位（如 oaldpe10-lite）
+        function catalogAuthName(varName, file, shown) {
+            const cat = getCatalog();
+            const norm = (s) => String(s == null ? '' : s).toLowerCase()
+                .replace(/\.(json|js)$/i, '').replace(/-dict$/i, '').replace(/_dict$/i, '')
+                .replace(/[^a-z0-9]/g, '');
+            const f = String(file || '').toLowerCase();
+            if (f) {
+                const hit = cat.find(c => String((c && c.file) || '').toLowerCase() === f);
+                if (hit) return hit.label || hit.name || '';
+            }
+            const hit2 = cat.find(c => c && c.varName === varName);
+            if (hit2) return hit2.label || hit2.name || '';
+            // 名称本身可能就是文件名/变量名占位（如 oaldpe10-lite）：归一化后再匹配一次
+            const nk = norm(shown);
+            if (nk) {
+                const hit3 = cat.find(c => c && (norm(c.varName) === nk || norm(c.file) === nk));
+                if (hit3) return hit3.label || hit3.name || '';
+            }
+            return '';
+        }
         // 应用引擎广播的状态快照
         function applyPickerState(state) {
             if (!state) return;
             pickerData.preferred = state.preferred || null;
             pickerData.list = (state.list || [])
-                .map(x => ({ varName: x.varName, name: x.name, enabled: !!x.enabled }))
+                .map(x => {
+                    const meta = getDictMeta(x.varName);
+                    const auth = catalogAuthName(x.varName, meta && meta.file, x.name);
+                    return { varName: x.varName, name: auth || x.name, enabled: !!x.enabled };
+                })
                 .filter(x => !hiddenVars.has(x.varName));
             renderPicker();
             // 同步「例句填充」下拉：仅列出能提供例句的已启用词典

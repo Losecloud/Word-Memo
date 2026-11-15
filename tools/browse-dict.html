@@ -857,6 +857,7 @@ if (typeof window.define !== 'function') {
   let splitDict = '';
   try { splitDict = localStorage.getItem('dictSplitDict') || ''; } catch (e) { /* 忽略 */ }
   let lastDetail = null; // 当前详情的参数快照，供分栏开关/副栏重绘复用
+  let lastSearchQ = ''; // 最近一次查询词：词典名异步就绪后重发结果，刷新来源标签
   if (LOOKUP) document.body.classList.add('lookup-mode');
 
   // 纯文本提取（用于列表预览）
@@ -1129,32 +1130,179 @@ if (typeof window.define !== 'function') {
     return m ? m[0] : s;
   }
 
+  // 名字是否只是从文件名 / varName 推出来的占位名（如 youci、YOUCI_DICT、collins）：
+  // 这类名字不是权威名称，先显示「加载中…」，等 dict-manifest.js 给出正式名再替换
+  function isPlaceholderDictName(name, varName, file) {
+    const s = String(name == null ? '' : name).trim();
+    if (!s) return true;
+    const v = String(varName == null ? '' : varName).trim();
+    const vbase = v.replace(/_DICT$/i, '');
+    const fbase = String(file == null ? '' : file).replace(/-dict\.(js|json)$/i, '');
+    const ls = s.toLowerCase();
+    if (v && ls === v.toLowerCase()) return true;
+    if (vbase && ls === vbase.toLowerCase()) return true;
+    if (fbase && ls === fbase.toLowerCase()) return true;
+    // 纯 ASCII（含下划线/连字符/数字）几乎都是文件名或变量名推导物
+    if (/^[a-z0-9_\-]+$/i.test(s)) return true;
+    return false;
+  }
+
+  // 权威名称：内置官方词典名（与 tools/web2ob.py 的 DICT_CATALOG 一致）。
+  // 作为最后一道兜底：manifest/catalog 在 iframe 内都读不到时，也不再把文件名当词典名显示
+  const BUILTIN_DICT_NAMES = {
+    'ENGLISHWORDS_DICT': '基础词典 Basic',
+    'YOUCI_DICT': '优词词根 Youci Root',
+    'COLLINS柯林斯英语同义词字典_COLLINS_THESAURUS_DARKDICKENS_DICT': '柯林斯同义词 Collins Thesaurus',
+    '牛津同义词词词典_DICT': '牛津同义词 Oxford Thesaurus',
+    '英语词根词缀词频_DICT': '词根词缀词频 Roots & Affixes',
+    'COLLINS_DICT': '柯林斯高阶 Collins COBUILD',
+    'OALDPE10_LITE_DICT': '牛津10简明 OALD10 Lite'
+  };
+  function authoritativeDictName(varName, file) {
+    const normKey = function (s) {
+      return String(s == null ? '' : s).toLowerCase()
+        .replace(/^.*\//, '').replace(/\.(json|js)$/i, '')
+        .replace(/-dict$/i, '').replace(/_dict$/i, '')
+        .replace(/[^a-z0-9]/g, '');
+    };
+    const wantVar = normKey(varName);
+    const wantFile = normKey(file);
+    // 内置官方名优先匹配（归一化，兼容 oaldpe10-lite / OALDPE10_LITE_DICT）
+    try {
+      for (const k in BUILTIN_DICT_NAMES) {
+        if (!Object.prototype.hasOwnProperty.call(BUILTIN_DICT_NAMES, k)) continue;
+        const nk = normKey(k);
+        if (nk && (nk === wantVar || nk === wantFile)) return BUILTIN_DICT_NAMES[k];
+      }
+    } catch (e) { /* 忽略 */ }
+    try {
+      const sources = [];
+      if (Array.isArray(window.DICT_MANIFEST)) sources.push(window.DICT_MANIFEST);
+      if (window.DICT_CATALOG && Array.isArray(window.DICT_CATALOG.dicts)) sources.push(window.DICT_CATALOG.dicts);
+      // 宿主页面与引擎同源：直接读父页面的安装清单，避免 iframe 内 manifest/catalog 未加载时拿不到正式名
+      try {
+        const p = window.parent;
+        if (p && p !== window) {
+          if (!sources.length && Array.isArray(p.DICT_MANIFEST)) sources.push(p.DICT_MANIFEST);
+          if (p.DICT_CATALOG && Array.isArray(p.DICT_CATALOG.dicts)) sources.push(p.DICT_CATALOG.dicts);
+        }
+      } catch (e) { /* 跨域时忽略 */ }
+      for (let s = 0; s < sources.length; s++) {
+        const list = sources[s];
+        // ① 精确 varName
+        for (let i = 0; i < list.length; i++) {
+          const m = list[i];
+          if (m && m.varName === varName && (m.name || m.label)) return unifyDictName(m.name || m.label);
+        }
+        // ② 精确文件名
+        for (let i = 0; i < list.length; i++) {
+          const m = list[i];
+          const mf = String((m && (m.file || m.url)) || '').split('/').pop().toLowerCase();
+          if (wantFile && mf && mf === String(file || '').split('/').pop().toLowerCase() && (m.name || m.label)) {
+            return unifyDictName(m.name || m.label);
+          }
+        }
+        // ③ 归一化后比较：兼容旧版把 varName 存成 oaldpe10-lite / OALDPE10_LITE 等变体
+        for (let i = 0; i < list.length; i++) {
+          const m = list[i];
+          if (!m || (!m.name && !m.label)) continue;
+          if (wantVar && (normKey(m.varName) === wantVar || normKey(m.file) === wantVar)) return unifyDictName(m.name || m.label);
+          if (wantFile && (normKey(m.file) === wantFile || normKey(m.varName) === wantFile)) return unifyDictName(m.name || m.label);
+        }
+      }
+    } catch (e) { /* 忽略 */ }
+    return '';
+  }
+
+  // 名称尚未就绪的最长等待时间：超时后回退到占位名，避免用户导入的词典永远停在加载中
+  const DICT_NAME_WAIT_MS = 8000;
+
+  // 展示用小名：名称未就绪时返回「加载中…」，而不是先把文件名/简称显示出来
+  function dictDisplayName(varName) {
+    const d = DICTS[varName];
+    if (!d) return '';
+    if (d.namePending) {
+      if (Date.now() - (d.nameWaitStart || 0) < DICT_NAME_WAIT_MS) return '加载中…';
+      d.namePending = false;
+    }
+    return dictShortName(d.name);
+  }
+
+  // 名称对账：把 manifest 里的正式名回填到内存与已存清单，替换文件名占位名；
+  // 有任何变化就重发上次查询 / 重绘当前详情，让「加载中…」即时变成正式名
+  function resolveDictNames() {
+    let changed = false;
+    Object.keys(DICTS).forEach(function (v) {
+      const d = DICTS[v];
+      if (!d) return;
+      const auth = authoritativeDictName(v, d.meta && d.meta.file);
+      if (auth && d.name !== auth) {
+        d.name = auth;
+        if (d.meta) d.meta.name = auth;
+        d.namePending = false;
+        changed = true;
+        console.log('[dict-name] 回填正式名:', v, '→', auth);
+        // 同步写回已存清单，避免下次启动又读到旧占位名
+        try {
+          if (d.meta && d.meta.file) upsertSavedMeta({ varName: v, name: auth, file: d.meta.file });
+        } catch (e) { /* 忽略 */ }
+      } else if (d.namePending && Date.now() - (d.nameWaitStart || 0) >= DICT_NAME_WAIT_MS) {
+        d.namePending = false;
+        changed = true;
+        console.warn('[dict-name] 未找到权威名，回退占位名:', v, '→', d.name);
+      }
+    });
+    if (!changed) return;
+    // 广播给宿主（设置页/右侧栏的「首选查词词典」下拉）：否则列表仍停在旧占位名
+    try { broadcastPickerState(); } catch (e) { /* 忽略 */ }
+    try { renderSelect(); } catch (e) { /* 忽略 */ }
+    try { if (lastSearchQ) lookupSearch(lastSearchQ); } catch (e) { /* 忽略 */ }
+    try {
+      const box = $('detail');
+      if (lastDetail && box && box.style.display !== 'none') {
+        const st = lastDetail;
+        showDetail(st.w, st.base, st.favorited, st.cands, st.disp, st.note, st.noteTs, st.baseOnly, st.irr);
+      }
+    } catch (e) { /* 忽略 */ }
+  }
+
+  function scheduleDictNameResolve() {
+    let n = 0;
+    const tick = function () {
+      resolveDictNames();
+      const pending = Object.keys(DICTS).some(function (v) { return DICTS[v] && DICTS[v].namePending; });
+      if (pending && ++n < 30) setTimeout(tick, 300);
+    };
+    setTimeout(tick, 120);
+  }
+
   // detail-head 词典切换下拉：默认精简显示「book 图标 + 词典简称」，悬浮才浮现下拉外观，点击展开。
   // 仅列出已启用词典；当前词在该词典无条目时标记「未收录」且不可点，避免切过去只看到空词条。
   function buildDictSwitchHtml(curVar, word) {
     const curDict = DICTS[curVar];
-    if (!curDict || !curDict.name) return '';
+    if (!curDict) return '';
     const w = String(word == null ? '' : word).toLowerCase();
     let items = '';
     Object.keys(DICTS).forEach(v => {
       const dd = DICTS[v];
-      if (!dd || !dd.enabled || !dd.name) return;
+      if (!dd || !dd.enabled || (!dd.name && !dd.namePending)) return;
       const active = v === curVar;
       const loaded = !!dd.data;
       const miss = loaded && dd.data[resolveRedirect(v, w)] == null && dd.data[w] == null;
       let tag = '';
-      if (active) tag = '<i class="fi-rr-check dict-switch-item-check"></i>';
+      if (dd.namePending) tag = '<span class="dict-switch-item-tag">加载中…</span>';
+      else if (active) tag = '<i class="fi-rr-check dict-switch-item-check"></i>';
       else if (!loaded) tag = '<span class="dict-switch-item-tag">加载中…</span>';
       else if (miss) tag = '<span class="dict-switch-item-tag">未收录</span>';
-      items += '<div class="dict-switch-item' + (active ? ' active' : '') + (miss && !active ? ' disabled' : '') + '" data-var="' + esc(v) + '">' +
+      items += '<div class="dict-switch-item' + (active ? ' active' : '') + (miss && !active && !dd.namePending ? ' disabled' : '') + '" data-var="' + esc(v) + '">' +
         '<i class="fi-rr-book dict-switch-item-icon"></i>' +
-        '<span class="dict-switch-item-name">' + esc(dd.name) + '</span>' + tag + '</div>';
+        '<span class="dict-switch-item-name">' + esc(dd.namePending ? '加载中…' : dd.name) + '</span>' + tag + '</div>';
     });
     if (!items) return '';
     return '<span class="dict-switch">' +
       '<span class="dict-switch-trigger" title="切换词典">' +
         '<i class="fi-rr-book"></i>' +
-        '<span class="dict-switch-name">' + esc(dictShortName(curDict.name)) + '</span>' +
+        '<span class="dict-switch-name">' + esc(dictDisplayName(curVar)) + '</span>' +
         '<i class="fi-rr-angle-small-down dict-switch-chevron"></i>' +
       '</span>' +
       '<div class="dict-switch-panel"><div class="dict-switch-panel-title">切换词典</div>' + items + '</div>' +
@@ -1202,10 +1350,19 @@ if (typeof window.define !== 'function') {
   // 注册词典占位（不加载数据）：保存名称与后续加载所需 meta
   function registerDict(meta) {
     const d = DICTS[meta.varName] || {};
-    d.name = meta.name;
+    // 名称优先取 manifest 的权威名；取不到且只是文件名/变量名占位时，标记 pending，
+    // 界面先显示「加载中…」，等 manifest 到位再回填（不再把 youci 这类占位名直接亮出来）
+    const auth = authoritativeDictName(meta.varName, meta.file);
+    const nm = auth || meta.name || '';
+    d.name = nm;
+    d.namePending = !auth && isPlaceholderDictName(nm, meta.varName, meta.file);
+    if (d.namePending) {
+      console.warn('[dict-name] 名称待解析:', meta.varName, '| file:', meta.file, '| 暂用:', nm);
+    }
+    if (d.namePending && !d.nameWaitStart) d.nameWaitStart = Date.now();
     d.mdd = meta.mdd;
     d.size = meta.size || 0;
-    d.meta = { varName: meta.varName, name: meta.name, url: meta.url, text: meta.text, size: meta.size, mdd: meta.mdd, file: meta.file, format: meta.format };
+    d.meta = { varName: meta.varName, name: nm, url: meta.url, text: meta.text, size: meta.size, mdd: meta.mdd, file: meta.file, format: meta.format };
     d.enabled = isEnabled(meta.varName);
     DICTS[meta.varName] = d;
     return d;
@@ -3147,7 +3304,7 @@ if (typeof window.define !== 'function') {
     let metaHtml = '<span class="meta">未选择词典</span>';
     let body = '<div class="raw">（未找到可用的对照词典）</div>';
     if (v && DICTS[v]) {
-      metaHtml = buildDictSwitchHtml(v, st.w) || ('<span class="meta">' + esc(dictShortName(DICTS[v].name)) + '</span>');
+      metaHtml = buildDictSwitchHtml(v, st.w) || ('<span class="meta">' + esc(dictDisplayName(v)) + '</span>');
       if (DICTS[v].data) {
         body = buildEntryBody(v, st.w, false).body;
       } else {
@@ -3277,7 +3434,7 @@ if (typeof window.define !== 'function') {
       }
     } catch (e) { /* 忽略 */ }
     // 词典切换下拉：默认仅「book 图标 + 词典简称」，悬浮浮现下拉外观、点击展开切换其他已启用词典
-    let metaHtml = '<span class="meta">' + ((baseOnly || !(d && d.name)) ? (hasBaseInfo ? '基础词典' : '') : dictShortName(d.name)) + '</span>';
+    let metaHtml = '<span class="meta">' + ((baseOnly || !(d && d.name)) ? (hasBaseInfo ? '基础词典' : '') : dictDisplayName(cur)) + '</span>';
     if (!baseOnly && d && d.name) {
       const pickerHtml = buildDictSwitchHtml(cur, w);
       if (pickerHtml) metaHtml = pickerHtml;
@@ -3295,7 +3452,7 @@ if (typeof window.define !== 'function') {
       let sideMeta = '<span class="meta">未选择词典</span>';
       let sideBody = '<div class="raw">（未找到可用的对照词典）</div>';
       if (sideVar && DICTS[sideVar]) {
-        sideMeta = buildDictSwitchHtml(sideVar, w) || ('<span class="meta">' + esc(dictShortName(DICTS[sideVar].name)) + '</span>');
+        sideMeta = buildDictSwitchHtml(sideVar, w) || ('<span class="meta">' + esc(dictDisplayName(sideVar)) + '</span>');
         if (DICTS[sideVar].data) {
           sideBody = buildEntryBody(sideVar, w, false).body;
         } else {
@@ -3516,6 +3673,9 @@ if (typeof window.define !== 'function') {
       // 先按磁盘清单清理失效缓存（旧 vault / 已删词典遗留的 localStorage 与 IndexedDB），
       // 再决定加载哪些词典——否则陈旧缓存会伪装成「已安装」而绕开按需下载
       const manifestList = await loadManifest();
+      // 安装清单（file→正式名）作为名称兜底：manifest 缺失或被 WebView 缓存时，
+      // dict-catalog.js 仍能给出「牛津10简明 OALD10 Lite」这类正式名
+      try { if (!window.DICT_CATALOG) await loadScript('../data/dict-catalog.js'); } catch (e) { /* 忽略 */ }
       // 移动端（app:// / capacitor: 宿主）里 dict-manifest.js 会被 WebView 按 URL 缓存，
       // 且适配器刚写入的清单可能尚未对文件服务可见；此时读到的是安装前的空清单，
       // 若照旧清理会把刚装好的词典从 dictMetas/enabledDicts 里误删（表现为装了却查不到释义）。
@@ -3526,6 +3686,23 @@ if (typeof window.define !== 'function') {
       // 优先直接加载已保存的词典清单（跳过每次进入的清单扫描/目录弹窗）
       // 先同步加载最近用的词典（browseDictCur），其余已启用的后台静默加载
       const saved = getSavedMetas();
+      // 已存清单里的名称可能是旧名/文件名占位（如 youci）：以本次磁盘清单的权威名为准，
+      // 避免首屏先闪一下旧简称，再靠后台对账才改名
+      if (manifestList && manifestList.length) {
+        const authName = {};
+        const authFile = {};
+        manifestList.forEach(m => {
+          if (!m) return;
+          if (m.varName && m.name) authName[m.varName] = m.name;
+          const f = String(m.file || m.url || '').split('/').pop().toLowerCase();
+          if (f && m.name) authFile[f] = m.name;
+        });
+        saved.forEach(m => {
+          const f = String((m && m.file) || '').split('/').pop().toLowerCase();
+          const nm = authName[m.varName] || authFile[f];
+          if (nm) m.name = unifyDictName(nm);
+        });
+      }
       if (saved.length) {
         let last = null;
         try { last = localStorage.getItem('browseDictCur'); } catch (e) { /* 忽略 */ }
@@ -4125,8 +4302,8 @@ if (typeof window.define !== 'function') {
     return {
       preferred: pref || cur,
       list: Object.keys(DICTS)
-        .filter(v => DICTS[v].name)
-        .map(v => ({ varName: v, name: DICTS[v].name, enabled: !!DICTS[v].enabled }))
+        .filter(v => DICTS[v].name || DICTS[v].namePending)
+        .map(v => ({ varName: v, name: DICTS[v].namePending ? '加载中…' : DICTS[v].name, enabled: !!DICTS[v].enabled }))
     };
   }
   function broadcastPickerState() {
@@ -4208,6 +4385,7 @@ if (typeof window.define !== 'function') {
   }
   // 跨已启用词典检索：精准前缀优先，无精准则模糊；结果去重
   function lookupSearch(q) {
+    lastSearchQ = (q || '').trim().toLowerCase();
     q = (q || '').trim().toLowerCase();
     const exact = [], fuzzy = [];
     const seen = new Set();
@@ -4224,7 +4402,7 @@ if (typeof window.define !== 'function') {
       // 重定向条目（@@@LINK / Collins →see）：展示目标词形，避免详情标题仍停在索引词上
       const dispWord = target !== w ? target : w;
       const preview = previewText != null ? previewText : toText(html).slice(0, preferredHit ? 380 : 110);
-      arr.push({ w: target, disp: dispWord, dict: v, dictName: d.name, preview: preview, fuzzy: isFuzzy, preferred: preferredHit });
+      arr.push({ w: target, disp: dispWord, dict: v, dictName: d.namePending ? '' : d.name, dictNameLoading: !!d.namePending, preview: preview, fuzzy: isFuzzy, preferred: preferredHit });
     };
     // 中文查询：按首选词典顺序，在各已启用词典的中文释义里反查（基础词典由主页兜底，排在最后）
     if (/[\u4e00-\u9fa5]/.test(q)) {
@@ -4291,7 +4469,7 @@ if (typeof window.define !== 'function') {
           const d = DICTS[v];
           if (d.enabled && d.data && d.data[w] != null) {
             seen.add(w);
-            words.push({ w, dict: v, dictName: d.name, preview: toText(d.data[w]).slice(0, 110), fuzzy: false });
+            words.push({ w, dict: v, dictName: d.namePending ? '' : d.name, dictNameLoading: !!d.namePending, preview: toText(d.data[w]).slice(0, 110), fuzzy: false });
             break;
           }
         }
@@ -4365,10 +4543,10 @@ if (typeof window.define !== 'function') {
         const k = firstPat.replace(/[.!?]+$/, '').trim().toLowerCase();
         if (!list.some(function (e) { return e.replace(/[.!?]+$/, '').trim().toLowerCase() === k; })) list.unshift(firstPat);
       }
-      if (list.length) return { text: list[idx % list.length], dictName: d.name || v };
+      if (list.length) return { text: list[idx % list.length], dictName: d.namePending ? '' : (d.name || v) };
       // 本词典无例句时回落取英英定义句，仍按首选顺序继续找
       const def = extractDefinitionFromHtml(String(html), w);
-      if (def) return { text: def, dictName: d.name || v };
+      if (def) return { text: def, dictName: d.namePending ? '' : (d.name || v) };
     }
     return { text: '', dictName: '' };
   }
@@ -4609,6 +4787,11 @@ if (typeof window.define !== 'function') {
       const d = ev.data || {};
       if (d.__dictLookup !== 1) return;
       if (d.cmd === 'search') lookupSearch(d.q);
+      else if (d.cmd === 'dict-catalog') {
+        // 宿主下发安装清单：补上引擎内缺失的正式名，并立即重发查询/广播
+        try { window.DICT_CATALOG = { dicts: Array.isArray(d.dicts) ? d.dicts : [] }; } catch (e) { /* 忽略 */ }
+        resolveDictNames();
+      }
       else if (d.cmd === 'recent') lookupRecent();
       else if (d.cmd === 'user-config') hostUserConfig = d.config || null;
       else if (d.cmd === 'open') lookupOpen(d.w, d.q || '', d.dict, d.base, d.favorited, d.cands, d.disp, d.note, d.noteTs, d.baseOnly, d.irr, d.notes);
@@ -4694,7 +4877,15 @@ if (typeof window.define !== 'function') {
         let renamed = false;
         metas.forEach((m) => {
           const d = DICTS[m.varName];
-          if (d && d.name && m.name && d.name !== m.name) { d.name = m.name; renamed = true; }
+          if (!d) return;
+          // 权威名优先：另一视图写入的旧名/文件名占位不得覆盖已解析出的正式名
+          const auth = authoritativeDictName(m.varName, m.file);
+          const nextName = auth || m.name;
+          if (!nextName || d.name === nextName) return;
+          if (!auth && isPlaceholderDictName(nextName, m.varName, m.file) && d.name && !isPlaceholderDictName(d.name, m.varName, m.file)) return;
+          d.name = nextName;
+          d.namePending = !auth && isPlaceholderDictName(nextName, m.varName, m.file);
+          renamed = true;
         });
         const fresh = metas.filter((m) => !DICTS[m.varName]);
         if (!fresh.length) {
@@ -4725,7 +4916,7 @@ if (typeof window.define !== 'function') {
     });
   }
 
-  init().then(() => { if (LOOKUP) { lookupReady = true; post({ type: 'ready' }); broadcastPickerState(); } });
+  init().then(() => { if (LOOKUP) { lookupReady = true; post({ type: 'ready' }); broadcastPickerState(); } scheduleDictNameResolve(); });
 })();
 </script>
 </body>

@@ -665,6 +665,8 @@ class WordMemoryApp {
         this._sm2Backups = {};
         this.hintUsedForWords = []; // 记录每个单词是否使用过提示
         this.spellHint = []; // 记录拼写模式每个单词的提示情况 { count, idxs, wrongPos }（长词容错判定）
+        // 长词拼错 1 处判为黄色（unknown）的主列表下标：用于 SM-2 扣分减半与复习轮补偿
+        this._yellowSpellIdx = new Set();
         this.lastWordInfo = null; // 记录上一题的单词信息
         this.modeOverride = null; // 返回上一题时锁定使用的答题模式
         this.sessionModeOverride = null; // 结算页"换个模式"选定的模式（数组，作用于后续学习；退出学习时清除）
@@ -2221,17 +2223,13 @@ class WordMemoryApp {
         // 跨移动端/桌面断点时保持贴边正确
         window.addEventListener('resize', syncNebulaControlsOffset);
 
-        // 发音按钮
-        document.getElementById('soundBtn1').addEventListener('click', () => {
-            this.playSound();
-        });
-
-        document.getElementById('soundBtn2').addEventListener('click', () => {
-            this.playSound();
-        });
-
-        document.getElementById('soundBtn3').addEventListener('click', () => {
-            this.playSound();
+        // 音标即发音按钮（取消卡片左上角的喇叭图标）：点击音标朗读当前单词
+        ['wordPhonetic', 'rememberWordPhonetic', 'synonymWordPhonetic', 'liyiWordPhonetic'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.classList.add('phonetic-clickable');
+            el.title = '点击朗读';
+            el.addEventListener('click', () => this.playSound());
         });
 
         // 移动端学习头部发音按钮（与各模式卡片内发音按钮同逻辑）
@@ -7108,9 +7106,15 @@ class WordMemoryApp {
      * 长词（>8 字母）拼错/提示 1 次记 unknown、2 次记 wrong；短词直接记 wrong。
      * 已判定的题只允许 unknown → wrong 升级，不回退。
      */
-    _applySpellJudge(severity, word) {
+    _applySpellJudge(severity, word, cause) {
         const idx = this.currentWordIndex;
         const cur = this.wordFirstResults[idx];
+        // 黄色若来自「长词拼错 1 处」（而非提示）且本题没用提示，记录下标：SM-2 扣分减半
+        if (severity === 'unknown' && cause === 'spell'
+            && !(this.hintUsedForWords && this.hintUsedForWords[idx])) {
+            if (!this._yellowSpellIdx) this._yellowSpellIdx = new Set();
+            this._yellowSpellIdx.add(this._curMasterIndex());
+        }
         if (!cur) {
             // 首次判定：本题判断时刻，答题耗时到此为止
             this._stampAnswerTime();
@@ -10815,7 +10819,9 @@ ${example ? `- 例句：${example}` : ''}
         container.classList.add('syllable-splitting');
 
         const cRect = container.getBoundingClientRect();
-        const dur = 300;
+        // 切分时长随「自动切换时间」自适应：1 秒档用 200ms（快速档），
+        // ≥2 秒统一封顶 400ms（慢速档），不再继续变长
+        const dur = this.getAutoNextSeconds() >= 2 ? 400 : 200;
 
         let si = 0; // 当前 run 在 slots 中的起始下标
         runs.forEach((sylLens) => {
@@ -11004,7 +11010,7 @@ ${example ? `- 例句：${example}` : ''}
             // 如果有错误字母，标记为答错（但不播放动画、不更新进度条）
             if (wrongCount > 0) {
                 // 记录本题判定（长词拼错 1 处记「不知道」黄色，其余记「错误」红色）
-                this._applySpellJudge(severity, this.sessionWords[idx]);
+                this._applySpellJudge(severity, this.sessionWords[idx], 'spell');
 
                 // 判错时禁用"下一题"按钮并清除自动切换计时器
                 if (severity === 'wrong') {
@@ -11213,7 +11219,7 @@ ${example ? `- 例句：${example}` : ''}
 
         // 记录本题结果（已判错时不回退）并更新进度段颜色
         this.hintUsedForWords[idx] = true;
-        this._applySpellJudge(severity, this.sessionWords[idx]);
+        this._applySpellJudge(severity, this.sessionWords[idx], 'hint');
         if (severity === 'wrong') {
             document.getElementById('nextBtn').disabled = true;
             if (this.autoNextTimer) {
@@ -11879,6 +11885,7 @@ ${example ? `- 例句：${example}` : ''}
         this._tooEasyExcluded = new Set(); // 新一轮：本轮被「不再学习」移出的主列表下标
         this._roundWordModes = []; // 新一轮：每个主列表下标首次练习用的模式（判断「拼写疏忽」用）
         this._efHalfAdjusted = new Set(); // 已做过「拼写疏忽 EF 减半」补偿的主列表下标
+        this._yellowSpellIdx = new Set(); // 新一轮：长词拼错 1 处（黄色）的主列表下标
         this._sm2Backups = {}; // 新一轮：清空 SM-2 记忆快照
     }
 
@@ -12260,6 +12267,15 @@ ${example ? `- 例句：${example}` : ''}
             const modeKey = (this.currentMode === 'select' && this.isSelectProModeOn())
                 ? 'selectPro' : (this.currentMode || 'select');
             const gainScale = Storage.SM2_MODE_GAIN[modeKey] || 1;
+            // 长词拼错 1 处（黄色）属手滑级疏忽：EF 扣分减半；复习轮首次拼对再补偿一半，
+            // 最终累计扣分约为原来的 0.25 倍
+            const mi = (this._roundMasterIdx && this._roundMasterIdx.length === this.sessionWords.length)
+                ? this._roundMasterIdx[idx] : idx;
+            const yellowPartial = this.currentMode === 'spell'
+                && this.wordFirstResults && this.wordFirstResults[idx] === 'unknown'
+                && !(this.hintUsedForWords && this.hintUsedForWords[idx])
+                && this._yellowSpellIdx && this._yellowSpellIdx.has(mi);
+            const penaltyScale = yellowPartial ? 0.5 : 1;
             const prevMemory = Storage.getWordMemory(bookId, wordText);
             // 本轮首次触碰该词时留存原记忆，供「就练到这里」回滚非correct词（无效练习）
             if (this._sm2Backups) {
@@ -12268,19 +12284,21 @@ ${example ? `- 例句：${example}` : ''}
                     this._sm2Backups[bkey] = prevMemory;
                 }
             }
-            const newMemory = Storage.sm2(quality, prevMemory, gainScale);
+            const newMemory = Storage.sm2(quality, prevMemory, gainScale, penaltyScale);
             // 落盘时顺便做「每日复习量均衡」：把到期日摊到附近较空的日期（只小幅浮动）
             Storage.setWordMemory(bookId, wordText, newMemory, true);
             
-            console.log(`🧠 SM-2: "${wordText}" [${modeKey}×${gainScale}] quality=${quality} EF=${newMemory.ef.toFixed(2)} interval=${newMemory.interval}d next=${newMemory.nextReviewDate.slice(0,10)}`);
+            console.log(`🧠 SM-2: "${wordText}" [${modeKey}×${gainScale}${penaltyScale !== 1 ? ' 扣分×' + penaltyScale : ''}] quality=${quality} EF=${newMemory.ef.toFixed(2)} interval=${newMemory.interval}d next=${newMemory.nextReviewDate.slice(0,10)}`);
         } catch (e) {
             console.warn('SM-2 记忆更新失败:', e);
         }
     }
 
     /**
-     * 拼写模式「疏忽减半」：正式轮首次拼错（wrong）后，复习轮第一次就干净拼对，
+     * 拼写模式「疏忽减半」：正式轮首次拼错后，复习轮第一次就干净拼对，
      * 说明第一次多半只是手滑，把那次答错造成的 EF 降幅补偿回一半。
+     * 长词拼错 1 处（黄色）同样适用：正式轮扣分已减半，复习轮再补一半，
+     * 累计扣分约为原来的 0.25 倍。提示导致的黄色不补偿。
      * 复习轮再次拼错（_reviewFlag 已置位）则不补偿，保留原来的全量降分。
      */
     _maybeHalveEfForFirstReviewSpell(word) {
@@ -12289,8 +12307,11 @@ ${example ? `- 例句：${example}` : ''}
             if (!word || this.currentMode !== 'spell') return;
             const mi = this._curMasterIndex();
             if (mi < 0) return;
-            // 正式轮首次结果必须是「拼错」，且首次练习模式是拼写
-            if (!this._roundStatus || this._roundStatus[mi] !== 'wrong') return;
+            // 正式轮首次结果必须是「拼错」（红），或长词拼错 1 处（黄，非提示）
+            const st = this._roundStatus ? this._roundStatus[mi] : null;
+            const yellowPartial = st === 'unknown'
+                && this._yellowSpellIdx && this._yellowSpellIdx.has(mi);
+            if (st !== 'wrong' && !yellowPartial) return;
             if (this._roundWordModes && this._roundWordModes[mi] !== 'spell') return;
             // 只能是复习轮的第一遍；复习轮里再次拼错就不算疏忽，保留全量减分
             if (this._reviewFlag && this._reviewFlag[mi]) return;
