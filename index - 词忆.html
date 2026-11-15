@@ -6012,6 +6012,16 @@
         const dropdown = document.getElementById('dictLookupDropdown');
         const results = document.getElementById('dictLookupResults');
         const frame = document.getElementById('dictLookupFrame');
+        // 引擎页带时间戳加载：避免 WebView/HTTP 缓存继续跑旧版 browse-dict.html
+        //（词典名修复等改动必须先让引擎页本身更新，否则看起来「改了没效果」）
+        try {
+            if (frame) {
+                const base = frame.getAttribute('src') || 'tools/browse-dict.html?mode=lookup';
+                if (!/[?&]v=/.test(base)) {
+                    frame.setAttribute('src', base + (base.indexOf('?') >= 0 ? '&' : '?') + 'v=' + Date.now());
+                }
+            }
+        } catch (e) { /* 忽略 */ }
         const aiDetail = document.getElementById('dictLookupAiDetail');
         const clearBtn = document.getElementById('dictLookupClear');
         const wrap = document.getElementById('dictLookup');
