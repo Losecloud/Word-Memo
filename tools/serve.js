@@ -81,14 +81,17 @@ function upsertManifest(fname, content, varNameHint) {
   // 资源目录按文件名主干探测，与显示名无关——若按 name（可能被 DICT_DISPLAY_NAMES 改写成中文）探测，
   // 一旦词典配了显示名就找不到 data/<主干>/ 资源目录，样式会静默失效
   const stem = fname.replace(/-dict\.(js|json)$/i, '');
-  const name = DICT_DISPLAY_NAMES[fname] || stem;
+  const i = list.findIndex(x => x && x.file === fname);
+  // 显示名优先用官方名；否则沿用清单里已有的非占位名，避免重下某本词典时把其他词典名写成文件名
+  const prevName = i >= 0 && list[i] ? list[i].name : '';
+  const name = DICT_DISPLAY_NAMES[fname]
+    || (prevName && !/^[a-z0-9_\-\.]+$/i.test(String(prevName)) ? prevName : stem);
   const entry = { file: fname, name: name, varName: varName };
   if (/-dict\.json$/i.test(fname)) entry.format = 'json';
   // 同名资源目录存在则记录 mdd（词条 HTML 中的图片/音频/CSS 均相对该目录解析）
   const cand = path.join(DATA_DIR, stem);
   const mdd = (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) ? stem : '';
   if (mdd) entry.mdd = mdd;
-  const i = list.findIndex(x => x && x.file === fname);
   if (i >= 0) list[i] = Object.assign({}, list[i], entry);
   else list.push(entry);
   list.sort((a, b) => String(a.name).localeCompare(String(b.name)));

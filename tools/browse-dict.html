@@ -1158,6 +1158,16 @@ if (typeof window.define !== 'function') {
     'COLLINS_DICT': '柯林斯高阶 Collins COBUILD',
     'OALDPE10_LITE_DICT': '牛津10简明 OALD10 Lite'
   };
+  // 文件名 → 官方显示名（重扫目录时不能把其他词典名退化成文件名）
+  const OFFICIAL_FILE_NAMES = {
+    'englishwords-dict.json': '基础词典 Basic',
+    'youci-dict.json': '优词词根 Youci Root',
+    'collins柯林斯英语同义词字典_collins_thesaurus_darkdickens-dict.json': '柯林斯同义词 Collins Thesaurus',
+    '牛津同义词词词典-dict.json': '牛津同义词 Oxford Thesaurus',
+    '英语词根词缀词频-dict.json': '词根词缀词频 Roots & Affixes',
+    'collins-dict.json': '柯林斯高阶 Collins COBUILD',
+    'oaldpe10-lite-dict.json': '牛津10简明 OALD10 Lite'
+  };
   function authoritativeDictName(varName, file) {
     const normKey = function (s) {
       return String(s == null ? '' : s).toLowerCase()
@@ -4201,6 +4211,14 @@ if (typeof window.define !== 'function') {
 
       // 更新 dict-manifest.js（重新扫描该目录下所有 *-dict.js / *-dict.json）
       setStatus('更新清单…');
+      // 先读旧清单，按文件保留已有正式名：整表重扫不能把其他词典退回文件名占位
+      const prevNameByFile = {};
+      try {
+        const oldFh = await dir.getFileHandle('dict-manifest.js');
+        const oldTxt = await (await oldFh.getFile()).text();
+        const arr = /\[[\s\S]*\]/.exec(oldTxt);
+        if (arr) (JSON.parse(arr[0]) || []).forEach(x => { if (x && x.file && x.name) prevNameByFile[x.file] = x.name; });
+      } catch (e) { /* 无旧清单 */ }
       const manifest = [];
       for await (const entry of dir.values()) {
         if (entry.kind !== 'file' || !/^.+?-dict\.(js|json)$/i.test(entry.name) || entry.name === 'dict-manifest.js') continue;
@@ -4217,7 +4235,7 @@ if (typeof window.define !== 'function') {
           if (mv) vname = mv[1];
         }
         if (!vname) continue;
-        const item = { file: entry.name, name: stem, varName: vname };
+        const item = { file: entry.name, name: OFFICIAL_FILE_NAMES[entry.name] || prevNameByFile[entry.name] || stem, varName: vname };
         try { await dir.getDirectoryHandle(stem); item.mdd = stem; } catch (e) { /* 无同名资源目录 */ }
         manifest.push(item);
       }
