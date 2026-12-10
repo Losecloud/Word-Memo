@@ -1,6 +1,6 @@
 // 由 tools/web2ob.py 自动生成：词典数据安装清单（AI 工坊「词典」类目按此渲染）
 var DICT_CATALOG = {
- "updated": "2026-11-15",
+ "updated": "2026-12-11",
  "dicts": [
   {
    "file": "englishwords-dict.json",
@@ -100,7 +100,7 @@ var DICT_CATALOG = {
    "name": "牛津10简明 OALD10 Lite",
    "desc": "牛津高阶英汉双解（第10版）精简版，含音标、词性释义、例句、CEFR、习语与同义词辨析",
    "icon": "📕",
-   "size": 76669118,
+   "size": 76447359,
    "url": "https://github.com/Losecloud/Word-Memo/releases/download/dict-v1/oaldpe10-lite-dict.json",
    "mirrors": [
     "https://gh.monlor.com/https://github.com/Losecloud/Word-Memo/releases/download/dict-v1/oaldpe10-lite-dict.json",

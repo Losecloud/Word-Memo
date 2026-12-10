@@ -647,7 +647,7 @@ class WordMemoryApp {
         this.wordFirstResults = []; // 记录每个单词的初次答题结果（用于上一题标记）
         this.wordWrongOptions = []; // 记录每个单词本题答错过的所有选项（用于上一题 tooltip 展示）
         // 本轮复习状态：正式轮答错/未判对的词在本轮末尾自动进入复习轮，直到全部答对才结算。
-        // _roundWords 为本轮主单词列表（进度条基准）；_roundStatus 与之一一对应：
+        // _roundWords 为本轮主单词列表（进度条基准，固定为正式轮词数）；_roundStatus 与之一一对应：
         // null(未答) | 'correct' | 'wrong' | 'unknown' | 'reviewed'(复习已答对，绿色标但不计入正确率)
         this._roundWords = [];
         this._roundStatus = [];
@@ -655,9 +655,9 @@ class WordMemoryApp {
         this._roundSessionRef = null; // 已快照的 sessionWords 引用，用于识别新一轮
         this._isReviewRound = false; // 是否处于复习轮（复习轮不计正确率/耗时/练习记录）
         this._reviewResultBase = null; // 复习轮开始时的 sessionResults 快照，复习期间回滚
-        // 三个练习模式「不熟词」连对2轮判定（按 _roundWords 主下标）：
-        // _reviewFlag = 该词在复习轮里答错过一次（完全不熟，非疏忽）→ 之后须连续 2 轮干净答对才判过；
-        // _reviewStreak = 复习轮连续干净答对次数（答错一次清零），未满 2 保持原 wrong/unknown 留在复习池
+        // 复习轮判定（按 _roundWords 主下标）：
+        // _reviewFlag = 该词在复习轮里答错过；_reviewStreak 保留字段用于兼容旧逻辑。
+        // 现行规则：复习轮答对一次即通过，不再要求连续 2 轮答对。
         this._reviewFlag = {};
         this._reviewStreak = {};
         // 本轮每个词「首次被 SM-2 更新前」的记忆快照（键 `${bookId}:${word}`）。
@@ -1109,12 +1109,21 @@ class WordMemoryApp {
         // 整页 UI 均被隐藏（见 wm-sidebar-mode 样式），主题由查词引擎跟随宿主，
         // 故不进入登录/整页初始化流程，避免封面动画与后台任务在隐藏容器中空转。
         if (document.documentElement.classList.contains('wm-sidebar-mode')) {
+            // 侧栏视图与主页是两个文档：主页从 user/ 文件回填并写入 localStorage 后，
+            // 本页需丢弃旧配置缓存，否则会一直用启动瞬间读到的旧设置
+            // （如「显示词根词缀词典」变回关闭）。此处只失效缓存，不接管落盘钩子。
+            window.addEventListener('storage', function (e) {
+                if (e && e.key && e.key === Storage.getUserConfigKey()) Storage._invalidateConfigCache();
+            });
             this.settings = Storage.loadSettings();
             this.initSidebarSettingsModal();
             return;
         }
         // Obsidian 封面视窗（?wmView=cover）：只渲染可视化封面，不进入登录/整页初始化流程
         if (document.documentElement.classList.contains('wm-cover-mode')) {
+            window.addEventListener('storage', function (e) {
+                if (e && e.key && e.key === Storage.getUserConfigKey()) Storage._invalidateConfigCache();
+            });
             this.settings = Storage.loadSettings();
             this.initCoverView();
             return;
@@ -1673,6 +1682,9 @@ class WordMemoryApp {
 
     finishInit() {
         this.settings = Storage.loadSettings();
+        // 配置可能刚在登录流程中从 user/ 文件回填：再推一次给查词引擎，
+        // 避免引擎 iframe 就绪早于配置加载时，仍按启动时的旧值判断「显示词根词缀词典」等开关
+        this.notifyDictEngine('user-config', { config: this.getUserConfigForEngine() });
         
         // 确保音效设置有默认值（兼容旧数据）
         if (this.settings.enableSoundEffects === undefined) {
@@ -2230,6 +2242,12 @@ class WordMemoryApp {
             el.classList.add('phonetic-clickable');
             el.title = '点击朗读';
             el.addEventListener('click', () => this.playSound());
+        });
+
+        // 卡片左上角发音按钮：点击切换「屏蔽该词发音」，语音播放仍走音标/自动发音
+        ['soundBtn1', 'soundBtn2', 'soundBtn3'].forEach((id) => {
+            const btn = document.getElementById(id);
+            if (btn) btn.addEventListener('click', () => this.toggleWordSoundMute());
         });
 
         // 移动端学习头部发音按钮（与各模式卡片内发音按钮同逻辑）
@@ -2792,7 +2810,7 @@ class WordMemoryApp {
 
         const liyiSoundBtn = document.getElementById('liyiSoundBtn');
         if (liyiSoundBtn) liyiSoundBtn.addEventListener('click', () => {
-            if (this.liyiCurrentWord) {
+            if (this.liyiCurrentWord && !this.isWordSoundMuted(this.liyiCurrentWord.word)) {
                 this.speak(this.liyiCurrentWord.word);
             }
         });
@@ -5929,13 +5947,11 @@ class WordMemoryApp {
         // 本地失败：example 字段先尝试从词典引擎查找
         if (field === 'example' && typeof window.lookupExampleFromDict === 'function') {
             try {
-                // 多次刷新在同一词的多个例句间轮换：首次从第 1 条起（第 0 条通常已是自动填充的例句），
-                // 避免「再点刷新取回同一条 → 看起来没反应」
-                if (!this._exampleRotIdx) this._exampleRotIdx = new Map();
-                let rot = this._exampleRotIdx.get(key);
-                rot = (rot === undefined) ? 1 : rot + 1;
-                this._exampleRotIdx.set(key, rot);
-                const r = await window.lookupExampleFromDict(word.word, undefined, rot);
+                // 刷新：从配置词典的全部例句中随机取一条，并尽量避开当前已展示的例句，
+                // 保证每次点击都能换一个句型/来源，而不是按固定顺序轮换
+                const curEx = (word.definitions && word.definitions[0] && word.definitions[0].example) || '';
+                const fillVars = this._exampleFillVars();
+                const r = await window.lookupExampleFromDict(word.word, undefined, 0, curEx, fillVars.length ? fillVars : undefined);
                 const ex = (r && typeof r === 'object') ? String(r.text || '') : String(r || '');
                 const dn = (r && typeof r === 'object') ? String(r.dictName || '') : '';
                 if (ex) {
@@ -6713,6 +6729,15 @@ class WordMemoryApp {
                 this.showWord();
                 return;
             }
+            // 艾宾浩斯复习：还有剩余到期词且并入后不超过单轮上限 → 直接并入本轮练完，
+            // 避免出现「本轮 1 · 剩余 1」这种零散收尾轮
+            if (this._sm2MergeTailAtEnd()) {
+                this.showWord();
+                return;
+            }
+            // 窗口内被跳过的不可练词会让「答对词数」少于窗口格数，结算前把书签补齐到窗口末尾，
+            // 否则下一轮会只剩一个本轮已练过的词（如 versatile）
+            this._syncWindowEndProgress();
             this.showCompletion();
             return;
         }
@@ -6752,6 +6777,8 @@ class WordMemoryApp {
         // 首次作出判断的时刻。答题耗时只算到「判断」为止，判断之后的自动切换等待、
         // 阅读释义例句等都不计入，否则每个词都会多出 autoNextTime 秒
         this._wordAnswerT = null;
+        // 本题作答区防误触锁的解除时刻：锁内不接受输入，这段死时间不计入答题耗时
+        this._wordLockT = 0;
         this._wordAnswerMode = null; // 作答瞬间的练习模式（供错误次数按模式细分）
         this._spellDetailShownIdx = null; // 拼写模式「空栏填满即推右侧栏查词」的本题去重标记
         this._viewingLastWord = false;
@@ -6813,6 +6840,9 @@ class WordMemoryApp {
             this.showRememberMode(word);
         }
 
+        // 同步左上角发音按钮的屏蔽状态（斜杠标记）
+        this.updateSoundButtons();
+
         // 更新收藏状态显示（三态：首选词单实心 / 其他词单金色描边 / 从未收藏灰色描边）
         this.updateFavoriteDisplay(this.getFavoriteStarState(word.word));
 
@@ -6860,6 +6890,7 @@ class WordMemoryApp {
     // 出现点击即生效。此前记得么/拼写模式的正常答题路径根本没有落锁，故连点第二
     // 击会直接作用到新题；此处统一补齐。
     this._lockInputBriefly();
+    this._wordLockT = this._inputLockUntil; // 记录本题锁解除时刻（答题耗时从此刻起算）
     }
 
     // 自动切换下一题的秒数：词书独有设定优先，其次全局设置（含记得么模式，
@@ -7352,20 +7383,20 @@ class WordMemoryApp {
         // 词性 token：左侧须为行首/空白/标点（避免命中单词内部），右侧须为空白、
         // 中英文、开括号或标点（如「vt., vi.」）
         return escaped.replace(
-            /(^|[\s\u3000；;，,、。（()）【\[\]】「」『』!！?？~～—\-·:：/|&=])((?:vt|vi|vbl|adj|adv|prep|conj|pron|num|interj|aux|abbr|art|int|pl|ad|aj|av|n|v|a)\.)(?=\s|[\u4e00-\u9fffa-zA-Z0-9\[【(（<《；;，,、。!！?？)）\]】》])/g,
+            /(^|[\s\u3000；;，,、。（()）【\[\]】「」『』!！?？~～—\-·:：/|&=])((?:vt|vi|vbl|adj|adv|prep|conj|pron|num|interj|aux|abbr|art|int|pl|phr|ad|aj|av|n|v|a)\.)(?=\s|[\u4e00-\u9fffa-zA-Z0-9\[【(（<《；;，,、。!！?？)）\]】》])/g,
             '$1<span class="pos-strong">$2</span>'
         );
     }
 
     // 判定释义是否含词性标记（n./v./adj. …），供选项排版决定是否隐去词性
     hasPosMarker(text) {
-        return /(?:^|[\s\u3000；;，,、。（()）【\[\]】「」『』!！?？~～—\-·:：/|&=])(?:vt|vi|vbl|adj|adv|prep|conj|pron|num|interj|aux|abbr|art|int|pl|ad|aj|av|n|v|a)\./.test(String(text == null ? '' : text));
+        return /(?:^|[\s\u3000；;，,、。（()）【\[\]】「」『』!！?？~～—\-·:：/|&=])(?:vt|vi|vbl|adj|adv|prep|conj|pron|num|interj|aux|abbr|art|int|pl|phr|ad|aj|av|n|v|a)\./.test(String(text == null ? '' : text));
     }
 
     // 隐去释义中的词性标记（含其后空格），用于「正确答案无词性时，干扰项同样不显示词性」的场景
     stripPosMarkers(text) {
         return String(text == null ? '' : text).replace(
-            /(^|[\s\u3000；;，,、。（()）【\[\]】「」『』!！?？~～—\-·:：/|&=])((?:vt|vi|vbl|adj|adv|prep|conj|pron|num|interj|aux|abbr|art|int|pl|ad|aj|av|n|v|a)\.)\s?/g,
+            /(^|[\s\u3000；;，,、。（()）【\[\]】「」『』!！?？~～—\-·:：/|&=])((?:vt|vi|vbl|adj|adv|prep|conj|pron|num|interj|aux|abbr|art|int|pl|phr|ad|aj|av|n|v|a)\.)\s?/g,
             '$1'
         ).trim();
     }
@@ -7491,6 +7522,9 @@ class WordMemoryApp {
         // 弥补 showWord 结束时（选项尚未渲染）过早起算的部分。普通模式此处与
         // showWord 末尾几乎同时，等价于一次，无副作用。
         this._lockInputBriefly();
+        // Pro 异步取池后的这次落锁可能晚于 showWord 末尾：同步更新本题锁解除时刻，
+        // 保证选项真正可点之前的时间也算作死时间、不计入答题耗时
+        if (this._wordAnswerT === null) this._wordLockT = this._inputLockUntil;
     }
 
     // Pro 版干扰项池：词与释义一律取自「基础词典」——先形近词（形近度高者优先），
@@ -7834,9 +7868,17 @@ class WordMemoryApp {
         
         if (!exampleContainer || !exampleText) return;
 
+        // 词单里没有例句时，展示前即时向所选词典取一次（取到后重绘本区）
+        const pending = this.ensureExampleForDisplay(currentWord, () => {
+            if (this.sessionWords[this.currentWordIndex] === currentWord) {
+                this.showExampleOnWrongAnswer(type);
+            }
+        });
+
         // 获取例句
         const def = currentWord.definitions && currentWord.definitions[0];
-        const example = def?.example || '';
+        const rawExample = def?.example || '';
+        const example = this.isValidExample(rawExample, currentWord.word) ? rawExample : '';
 
         if (example) {
             // 保存当前例句文本，用于重新播放
@@ -7858,7 +7900,7 @@ class WordMemoryApp {
         } else {
             // 如果没有例句，只显示单词
             this.currentExample = '';
-            exampleText.textContent = '（该单词暂无例句）';
+            exampleText.textContent = pending ? '（正在提取例句…）' : '（该单词暂无例句）';
             exampleContainer.classList.remove('example-wrong', 'example-unknown', 'example-correct');
             exampleContainer.classList.add(`example-${type}`);
             exampleContainer.classList.add('show');
@@ -7877,9 +7919,9 @@ class WordMemoryApp {
     }
 
     // 例句是否「有效」：非空、非占位符 '-'，且至少含英文字母（空串/null/纯符号均视为无效）。
-    // 传入 word 时进一步要求「成句」：不能只是该词本身（如 "projector."），
-    // 也不能是过短的短语搭配（有效例句应为包裹该词的完整句子，词数 > 5），
-    // 否则视为缺例句，交由「例句填充」从所选词典补位。
+    // 传入 word 时进一步要求「不能只是该词本身」（如 "projector."）；
+    // 完整句优先，但词典只给短语例句（如 "a self-confident child"）时也视为有效，
+    // 否则大量复合词会一直显示「该单词暂无例句」。
     isValidExample(ex, word) {
         const s = String(ex == null ? '' : ex).trim();
         if (!s || s === '-') return false;
@@ -7890,7 +7932,7 @@ class WordMemoryApp {
         const w = strip(word);
         if (w && bare === w) return false; // 仅是该词本身，如 "projector."
         const wc = s.split(/\s+/).filter(t => /[a-zA-Z]/.test(t)).length;
-        return wc > 5; // 过短视为短语搭配，不算有效例句
+        return wc >= 2; // 单字占位无效；短语级词典例句可用
     }
 
     // 「例句填充」来源词典的展示名（例句末标注「——柯林斯高阶」用）
@@ -7923,42 +7965,77 @@ class WordMemoryApp {
         return s.exampleFillDict ? [String(s.exampleFillDict)] : [];
     }
 
+    // 展示例句前兜底：缺有效例句时异步向所选词典取一次，成功后回调重绘。
+    // 返回 true 表示正在提取（调用方可显示「正在提取例句…」）。
+    ensureExampleForDisplay(word, redraw) {
+        const def = word && word.definitions && word.definitions[0];
+        if (!word || this.isValidExample(def && def.example, word.word)) return false;
+        if (!this._exampleFillVars().length) return false;
+        // 刚失败过的词 60 秒内不再重试，避免重绘 → 再取 → 再失败的死循环
+        if (word.__exampleFillFailedAt && Date.now() - word.__exampleFillFailedAt < 60000) return false;
+        if (word.__exampleFillPending) return true;
+        word.__exampleFillPending = true;
+        this.fillMissingExample(word).then(ok => {
+            delete word.__exampleFillPending;
+            if (ok) delete word.__exampleFillFailedAt;
+            else word.__exampleFillFailedAt = Date.now();
+            // 成功或失败都重绘：失败时把「正在提取」还原为「暂无例句」
+            if (typeof redraw === 'function') redraw();
+        }).catch(() => {
+            delete word.__exampleFillPending;
+            word.__exampleFillFailedAt = Date.now();
+            if (typeof redraw === 'function') redraw();
+        });
+        return true;
+    }
+
     async fillMissingExample(wordObj) {
         const vars = this._exampleFillVars();
         if (!vars.length || !wordObj || !wordObj.word) return false;
         const def = wordObj.definitions && wordObj.definitions[0];
         if (def && this.isValidExample(def.example, wordObj.word)) return false;
         if (typeof window.lookupExampleFromDict !== 'function') return false;
-        // 多选来源：随机顺序依次尝试，取第一个有效例句（多词典互为兜底）。
-        // 上一次成功的词典本轮排到最后，避免两本都可用时来源老落在同一本
-        const order = vars.slice().sort(() => Math.random() - 0.5);
-        const lastVar = this._lastExampleFillVar;
-        if (order.length > 1 && lastVar) {
-            const li = order.indexOf(lastVar);
-            if (li >= 0) order.push(order.splice(li, 1)[0]);
-        }
+        // 多选来源：把配置词典的全部例句汇总后随机抽一条（引擎内去重、随机），
+        // 不再「随机词典顺序后固定取该词典第一条」。
         let ex = '';
         let dictVar = '';
         let usedVar = '';
-        for (const v of order) {
-            let got = '';
-            let gotDictName = '';
-            try {
-                const r = await window.lookupExampleFromDict(wordObj.word, v);
-                // 兼容旧返回（纯字符串）与新返回（{ text, dictName }）
-                got = (r && typeof r === 'object') ? String(r.text || '') : String(r || '');
-                gotDictName = (r && typeof r === 'object') ? String(r.dictName || '') : '';
-            } catch (e) {
-                got = '';
+        try {
+            const r = await window.lookupExampleFromDict(wordObj.word, undefined, 0, '', vars);
+            ex = (r && typeof r === 'object') ? String(r.text || '') : String(r || '');
+            dictVar = (r && typeof r === 'object') ? String(r.dictName || '') : '';
+            if (ex && this.isValidExample(ex, wordObj.word)) usedVar = dictVar;
+            else { ex = ''; dictVar = ''; }
+        } catch (e) { ex = ''; }
+
+        // 旧引擎/汇总取空时回落到逐本尝试（仍按随机顺序，保证不会因某本词典异常而整词无例句）
+        if (!ex) {
+            const order = vars.slice().sort(() => Math.random() - 0.5);
+            const lastVar = this._lastExampleFillVar;
+            if (order.length > 1 && lastVar) {
+                const li = order.indexOf(lastVar);
+                if (li >= 0) order.push(order.splice(li, 1)[0]);
             }
-            if (this.isValidExample(got, wordObj.word)) {
-                ex = got;
-                dictVar = gotDictName || v;
-                usedVar = v;
-                break;
+            for (const v of order) {
+                let got = '';
+                let gotDictName = '';
+                try {
+                    const r = await window.lookupExampleFromDict(wordObj.word, v);
+                    // 兼容旧返回（纯字符串）与新返回（{ text, dictName }）
+                    got = (r && typeof r === 'object') ? String(r.text || '') : String(r || '');
+                    gotDictName = (r && typeof r === 'object') ? String(r.dictName || '') : '';
+                } catch (e) {
+                    got = '';
+                }
+                if (this.isValidExample(got, wordObj.word)) {
+                    ex = got;
+                    dictVar = gotDictName || v;
+                    usedVar = v;
+                    break;
+                }
             }
         }
-        if (!dictVar) return false;
+        if (!ex) return false;
         this._lastExampleFillVar = usedVar || dictVar;
         if (!wordObj.definitions || !wordObj.definitions.length) {
             wordObj.definitions = [{ pos: '', meaning: '', example: '' }];
@@ -7967,7 +8044,7 @@ class WordMemoryApp {
         // 顶层 example 字段（熟词僻义等部分视图读取 word.example）：一并补位
         if (!this.isValidExample(wordObj.example, wordObj.word)) wordObj.example = ex;
         // 记录例句来源词典（仅用于展示时标注「——柯林斯高阶」，不写进例句正文）
-        wordObj.definitions[0].exampleSource = this.exampleFillLabel(dictVar);
+        wordObj.definitions[0].exampleSource = dictVar ? this.exampleFillLabel(dictVar) : '';
         // 同时写入全局例句缓存：供「读不到对象引用」的消费方（如英文扑克锦囊）取用
         try { (window.__exFillCache = window.__exFillCache || {})[String(wordObj.word).toLowerCase()] = ex; } catch (e) { /* 忽略 */ }
         return true;
@@ -8004,13 +8081,16 @@ class WordMemoryApp {
         if (display && !display.classList.contains('hidden')) return;
         const word = this.sessionWords[this.currentWordIndex];
         if (!word) return;
+        // 缺例句时即时补一次，取到后重绘本提示区
+        const pending = this.ensureExampleForDisplay(word, () => this.showRememberHint(true));
         const _hintDef = word.definitions?.[0];
-        const example = _hintDef?.example || '';
+        const rawHintExample = _hintDef?.example || '';
+        const example = this.isValidExample(rawHintExample, word.word) ? rawHintExample : '';
         const el = document.getElementById('rememberHintExample');
         if (el) {
             el.innerHTML = example
                 ? this.highlightWordInExample(example, word.word, 'unknown') + this.exampleSourceSuffix(_hintDef)
-                : '（该单词暂无例句）';
+                : (pending ? '（正在提取例句…）' : '（该单词暂无例句）');
         }
         zone.classList.add('show');
     }
@@ -8059,6 +8139,21 @@ class WordMemoryApp {
         if (text && typeof window.showWordDetailInSidebar === 'function') {
             // holdMs>0：锁定右侧栏若干毫秒，期间不接受其他查词显示抢占（拼写模式空栏填满即现专用）
             window.showWordDetailInSidebar(text, holdMs > 0 ? { holdMs: holdMs } : undefined);
+        }
+    }
+
+    // 主动查看某个（干扰项）单词的详情：优先右侧查词栏；网页端没有侧栏时退回首屏查词下拉
+    showSidebarWordDetail(word) {
+        const text = String(word == null ? '' : word).trim();
+        if (!text) return;
+        let handled = false;
+        try {
+            if (typeof window.showWordDetailInSidebar === 'function') {
+                handled = window.showWordDetailInSidebar(text) === true;
+            }
+        } catch (e) { /* 忽略 */ }
+        if (!handled && typeof window.openDictLookupWord === 'function') {
+            window.openDictLookupWord(text);
         }
     }
 
@@ -8598,6 +8693,19 @@ ${example ? `- 例句：${example}` : ''}
             this.nextWord();
             return;
         }
+        // 已答对、等待切下一题时再点其它错误选项：只把该干扰词的详情推到右侧查词栏（网页端退回首屏查词），
+        // 不改判、不重播反馈；同时停掉自动切题倒计时，留出阅读时间（点「下一个」或再点正确项即可继续）
+        if (this.wordResults[this.currentWordIndex] === 'correct'
+            && selected !== '不知道' && selected !== '如何记忆？') {
+            const wrongWord = this.meaningToWordMap && this.meaningToWordMap[selected];
+            if (wrongWord) {
+                if (this.autoNextTimer) { clearTimeout(this.autoNextTimer); this.autoNextTimer = null; }
+                this._autoNextDeadline = null;
+                this._clearSwitchCountdown();
+                this.showSidebarWordDetail(wrongWord);
+            }
+            return; // 已答对：任何其它选项都只作查看，不再改动本题结果
+        }
         console.log('📝 selectOption 被调用:', { selected, correct });
         
         // 检测是否点击了"如何记忆？"按钮
@@ -8625,8 +8733,8 @@ ${example ? `- 例句：${example}` : ''}
             // 已判错（答错/不知道）后再次点对：仍保留「不知道」可点，
             // 让用户能主动改判为「不知道」（不熟悉而非蒙对）；首次答对则用于反悔窗口改判
             const wasJudged = !!this.wordFirstResults[correctIdx];
-            // 答对了：其余选项禁用，仅「正确答案」保留可点——再点一次即可立即切下一题
-            // （见方法开头的快速切题分支）。未开启自动切换时无需等待窗口，仍全部禁用。
+            // 答对了：其余选项不再置灰禁用——保留可点，点击只在右侧查词栏查看该干扰词的详情，
+            // 不改判、不重播反馈（见 selectOption 开头的「已答对」分支）。
             buttons.forEach(btn => {
                 // 使用dataset.option准确匹配，避免textContent的换行符问题
                 const btnOption = btn.dataset.option;
@@ -8635,6 +8743,10 @@ ${example ? `- 例句：${example}` : ''}
                     btn.disabled = !this.settings.autoNext;
                 } else if (btnOption === '不知道' && (isFirstCorrect || wasJudged)) {
                     btn.disabled = false;
+                } else if (this.meaningToWordMap && this.meaningToWordMap[btnOption]) {
+                    btn.disabled = false;
+                    btn.classList.add('option-reviewable');
+                    btn.title = '点击查看该词详情';
                 } else {
                     btn.disabled = true;
                 }
@@ -8800,6 +8912,14 @@ ${example ? `- 例句：${example}` : ''}
                     // 其他选项禁用
                     btn.disabled = true;
                 }
+            });
+            // 与答对时的「对照记忆」一致：在其余干扰项下方浮现其真实单词
+            // （正确答案、无正确答案、不知道/如何记忆？等特殊项不显示）
+            buttons.forEach(btn => {
+                const opt = btn.dataset.option;
+                if (opt === correct || opt === '无正确答案' || opt === '不知道' || opt === '如何记忆？') return;
+                const w = this.meaningToWordMap && this.meaningToWordMap[opt];
+                if (w) this.showOriginalWord(btn, w);
             });
             
             // 如果是在记得么模式下，也显示“如何记忆？”按钮逻辑
@@ -9138,8 +9258,8 @@ ${example ? `- 例句：${example}` : ''}
             this._inputLockUntil = 0; // 绕开作答防误触缓冲（此判定由程序发起，非用户点击）
             this.handleRememberNotRemembered(word);
             this._inputLockUntil = lock;
-            // 自动判为「不知道」时也朗读一次（尊重「自动发音」设置），便于听音记词
-            if (this.settings.autoSound) this.speak(word.word);
+            // 自动判为「不知道」时也朗读一次（尊重「自动发音」设置与单词屏蔽标记）
+            if (this.settings.autoSound && !this.isWordSoundMuted(word.word)) this.speak(word.word);
         }
     }
 
@@ -9147,6 +9267,8 @@ ${example ? `- 例句：${example}` : ''}
     // 会话开头整页铺出单词小卡：单击看释义并查词，左键长按标记不熟；
     // 全部翻完后用不熟词列表切回传统「记得么」一页一词重点攻克。
     isRememberProModeOn() {
+        const book = this.currentModeBook !== undefined ? this.currentModeBook : this.currentBook;
+        if (book && typeof book.rememberProMode === 'boolean') return book.rememberProMode;
         return !!this.settings.rememberProMode;
     }
 
@@ -9432,7 +9554,7 @@ ${example ? `- 例句：${example}` : ''}
         }
         st.revealed.add(key);
         this._fillRmProCard(card, word);
-        this.speak(word.word);
+        if (!this.isWordSoundMuted(word.word)) this.speak(word.word);
         // 查词详情：仅在 Obsidian 宿主且开启「右侧窗口查词」时交给右侧栏承接；
         // 网页版不再自动展开顶部查词面板，避免扫词时被弹层打断
         try {
@@ -10157,20 +10279,28 @@ ${example ? `- 例句：${example}` : ''}
 
         const def = word.definitions && word.definitions[0];
 
+        // 缺例句时即时补一次，取到后重绘本区
+        const pending = this.ensureExampleForDisplay(word, () => {
+            if (this.sessionWords[this.currentWordIndex] === word) {
+                this.showRememberAnswerReveal(type);
+            }
+        });
+
         // 释义（位于例句上方）；词性标记用特粗体突出
         const meaningTextElem = document.getElementById('rememberMeaningText');
         if (meaningTextElem) meaningTextElem.innerHTML = this.boldPosHtml(def?.meaning || '暂无释义');
         document.getElementById('rememberMeaningSection').classList.remove('hidden');
 
         // 例句（单词高亮跟随卡片主色调）
-        const example = def?.example || '';
+        const rawExample = def?.example || '';
+        const example = this.isValidExample(rawExample, word.word) ? rawExample : '';
         const exampleTextElem = document.getElementById('rememberExampleText');
         if (example) {
             this.currentExample = example; // 保存当前例句，供点击重放
             exampleTextElem.innerHTML = this.highlightWordInExample(example, word.word, type) + this.exampleSourceSuffix(def);
         } else {
             this.currentExample = '';
-            exampleTextElem.textContent = '（该单词暂无例句）';
+            exampleTextElem.textContent = pending ? '（正在提取例句…）' : '（该单词暂无例句）';
         }
     }
 
@@ -11176,6 +11306,8 @@ ${example ? `- 例句：${example}` : ''}
             };
         })();
         if (!word || !word.word) { finish(); return; }
+        // 该词被标记屏蔽发音：直接完成，不等待语音结束
+        if (this.isWordSoundMuted(word.word)) { finish(); return; }
         if (this._spellPronTimer) clearTimeout(this._spellPronTimer);
         this._spellPronTimer = setTimeout(() => {
             this._spellPronTimer = null;
@@ -11505,8 +11637,11 @@ ${example ? `- 例句：${example}` : ''}
                 // 以「首次作出判断」的时刻为终点（不再用 Date.now()，否则会把判断之后的
                 // 自动切换等待、释义阅读时间也算进来，导致平均答题速度普遍偏大）
                 const endT = this._wordAnswerT || this._wordTimerPausedAt || Date.now();
+                // 起点跳过新题出现后的防误触锁：锁内点击会被忽略，并非用户思考时间。
+                // 不扣除时，再快的作答也会被卡在 0.6s 锁 + 事件处理 ≈ 0.7s 的下限
+                const startT = Math.max(this._wordStartT, this._wordLockT || 0);
                 // 兜底夹紧为非负：正常情况下起点早于终点，异常时序（如暂停/恢复）也绝不产生负数耗时
-                const sec = Math.max(0, (endT - this._wordStartT) / 1000);
+                const sec = Math.max(0, (endT - startT) / 1000);
                 this._answerDurations.push(sec);
                 // 同步记录「词 + 耗时」供结算页散点图使用（与耗时数组同源同序，重练同样不计入）
                 const recorded = this.sessionWords[this.currentWordIndex];
@@ -11538,17 +11673,11 @@ ${example ? `- 例句：${example}` : ''}
                     // 「不再学习」移出的词：无论此前是否答错，都保持「已移出」，不进入复习轮
                     this._roundStatus[mi] = 'excluded';
                 } else if (this._isReviewRound) {
-                    // 复习答对 → 标绿（reviewed）；仍答错则保持原 wrong/unknown，留待下一复习轮。
-                    // 三个练习模式统一区分两种答错：疏忽（复习轮1即答对）1 轮即过；
-                    // 复习轮里又答错一次 = 完全不熟，须连续 2 轮干净答对才判过（防运气答对/蒙对），
-                    // 期间任何一轮答错重新计数，保持原 wrong/unknown 继续留在复习池
+                    // 复习答对 → 立即标绿通过；答错则保持原 wrong/unknown，留在复习池下一轮再练。
+                    // 不再要求「答错后连续 2 轮答对」——否则会出现已答对却仍被塞进
+                    // 最后一轮单词语义的「剩余 1 个」，让用户误以为程序莫名把词挤到下一轮。
                     if (this.wordFirstResults[this.currentWordIndex] === 'correct') {
-                        if (this._reviewFlag[mi]) {
-                            this._reviewStreak[mi] = (this._reviewStreak[mi] || 0) + 1;
-                            if (this._reviewStreak[mi] >= 2) this._roundStatus[mi] = 'reviewed';
-                        } else {
-                            this._roundStatus[mi] = 'reviewed';
-                        }
+                        this._roundStatus[mi] = 'reviewed';
                     } else {
                         this._reviewFlag[mi] = true;
                         this._reviewStreak[mi] = 0;
@@ -11703,7 +11832,30 @@ ${example ? `- 例句：${example}` : ''}
         } else {
             wait = level === 'low' ? 700 : (level === 'high' ? 1400 : 1000);
         }
-        setTimeout(fn, wait);
+        // 排队登记：结算页/继续复习前可强制提前执行，避免到期数读到「上一词尚未落盘」的旧值
+        if (!this._deferredStats) this._deferredStats = [];
+        const task = { fn: fn, timer: 0, done: false };
+        task.timer = setTimeout(() => this._runDeferredStat(task), wait);
+        this._deferredStats.push(task);
+    }
+
+    // 执行一条延后统计任务（幂等：手动提前执行后，原定时器到点不会再跑第二次）
+    _runDeferredStat(task) {
+        if (!task || task.done) return;
+        task.done = true;
+        if (task.timer) { clearTimeout(task.timer); task.timer = 0; }
+        if (this._deferredStats) {
+            const i = this._deferredStats.indexOf(task);
+            if (i >= 0) this._deferredStats.splice(i, 1);
+        }
+        try { task.fn(); } catch (e) { console.warn('延后统计执行失败:', e); }
+    }
+
+    // 立即执行所有尚未到点的延后统计：结算页的到期数、错题与进度必须基于最新落盘，
+    // 否则最后一题的记忆更新还在动画等待里，结算会显示「剩余 1」而点击却提示暂无到期单词
+    _flushDeferredStats() {
+        const list = (this._deferredStats || []).slice();
+        list.forEach((t) => this._runDeferredStat(t));
     }
 
     // 答对后反悔（蒙对）：撤销尚未落盘的答对记账与视觉态，随后由「不知道」判定流程重新记录。
@@ -11880,7 +12032,7 @@ ${example ? `- 例句：${example}` : ''}
         this._roundMasterIdx = this.sessionWords.map((_, i) => i);
         this._isReviewRound = false;
         this._reviewResultBase = null;
-        this._reviewFlag = {}; // 新一轮：清空「不熟词」连对2轮判定状态
+        this._reviewFlag = {}; // 新一轮：清空复习轮答错标记
         this._reviewStreak = {};
         this._tooEasyExcluded = new Set(); // 新一轮：本轮被「不再学习」移出的主列表下标
         this._roundWordModes = []; // 新一轮：每个主列表下标首次练习用的模式（判断「拼写疏忽」用）
@@ -11890,7 +12042,9 @@ ${example ? `- 例句：${example}` : ''}
     }
 
     // 本轮结束：若仍有答错/未判对的词，按错题先后顺序构造复习轮并返回 true；否则返回 false（进入结算）。
-    // 复习期间不计入正确率/平均耗时/练习记录；复习再次答错的词会在下一复习轮继续，直到全部答对
+    // 复习期间不计入正确率/平均耗时/练习记录；复习再次答错的词会在下一复习轮继续，直到全部答对。
+    // 进度条分母始终保持正式轮的词数（如 50），复习轮通过 _roundMasterIdx 把当前词映射回
+    // 它原来那一段进度，用户能直接看出正在重练哪个错词。
     _prepareReviewRound() {
         if (!this._roundWords.length) return false;
         const failed = [];
@@ -11951,6 +12105,32 @@ ${example ? `- 例句：${example}` : ''}
             }
             track.appendChild(segment);
         }
+    }
+
+    // 整轮练完后，把书签推进到本窗口末尾（sessionStartIndex + 答对词数会少算窗口内被跳过的
+    // 不可练词，书签停在窗口中间 → 下一轮只剩一个已经练过的词）。
+    // 仅当本轮所有词都有终态（答对/复习通过/已移出）才推进；提前「就练到这里」不推进。
+    _syncWindowEndProgress() {
+        if (this.isReviewMode || this._isSm2Review) return;
+        if (!this.currentBook || typeof this._sessionWindowEnd !== 'number') return;
+        const words = this._roundWords || [];
+        const status = this._roundStatus || [];
+        if (!words.length) return;
+        const allSettled = words.every((_, i) => {
+            const st = status[i];
+            return st === 'correct' || st === 'reviewed' || st === 'excluded';
+        });
+        if (!allSettled) return;
+        try {
+            const fresh = Storage.getBook(this.currentBook.id);
+            const cur = (fresh && fresh.progress && fresh.progress.currentIndex) || 0;
+            const next = Math.max(cur, this._sessionWindowEnd);
+            if (next === cur) return;
+            Storage.updateBookProgress(this.currentBook.id, {
+                currentIndex: next,
+                lastPracticeAt: new Date().toISOString()
+            });
+        } catch (e) { /* 读取/写入失败时忽略，按原进度继续 */ }
     }
 
     // 实时更新词书进度（每答完一题后调用）
@@ -12839,6 +13019,9 @@ ${example ? `- 例句：${example}` : ''}
 
     // 显示完成页面
     showCompletion() {
+        // 先把仍在动画等待中的统计/SM-2 落盘跑完，再读到期数：否则最后一题刚作答的记忆
+        // 还没写入，结算会显示「剩余 1」，点击继续复习却提示暂无到期单词（数字与实际不一致）
+        this._flushDeferredStats();
         // 记录本轮实际使用的模式（临时覆盖优先），供「换个模式」弹窗默认选中：
         // 弹窗必须在清空覆盖之后仍能沿用刚练完的模式，否则会回落到全局设置而选错
         this._completionRoundModes = (Array.isArray(this.sessionModeOverride) && this.sessionModeOverride.length)
@@ -12920,10 +13103,14 @@ ${example ? `- 例句：${example}` : ''}
             // 故当前只剩 189。这里同时给出「本轮 N · 剩余 M」，两者都明确。
             // 提前练习（ahead）模式下今日已无到期，剩余数取明日到期，避免误显"已复习完"
             // 顺序：今日仍有到期 → 继续复习；今日已清空但明日有 → 提前练习明日；都无 → 已复习完
-            const todayLeft = Storage.getDueWords().length;
-            const tomorrowLeft = Storage.getDueWords({ ahead: true }).length;
+            // 只统计「可练且本轮未练过」的词，避免显示「剩余 1」却练不了或又开一轮
+            const todayLeft = this._sm2PendingDue(false).length;
+            const tomorrowLeft = this._sm2PendingDue(true).length;
             if (todayLeft > 0) {
-                continueBtn.textContent = `继续复习 (本轮 ${this._sm2RoundCount || 0} · 剩余 ${todayLeft})`;
+                // 「本轮」= 下一轮实际要练的词数（每轮上限 50），「剩余」= 当前全部到期数。
+                // 两者同源：此前「本轮」取的是刚结束那一轮的词数，会显示 20 而点进去只有 1 个
+                const nextRound = Math.min(50, todayLeft);
+                continueBtn.textContent = `继续复习 (本轮 ${nextRound} · 剩余 ${todayLeft})`;
                 continueBtn.onclick = () => this.startSm2Review(false);
             } else if (tomorrowLeft > 0) {
                 continueBtn.textContent = '意犹未尽，提前练习明日？';
@@ -13034,7 +13221,12 @@ ${example ? `- 例句：${example}` : ''}
             !tooEasySet.has(`${w._bookId || this.currentBook.id}:${w.word}`));
         // 遵循词书独立「每次学习数量」（留空回退全局设置；-1 表示不限、全量复习）
         const perSession = this.resolveWordsPerSession(book);
-        this.sessionWords = perSession === -1 ? pending : pending.slice(0, perSession);
+        // 兜底：错题只剩零星几个（≤5）且总量不超过单轮上限 50 时并入本轮，避免多出一轮只练几个
+        let limit = perSession;
+        if (limit !== -1 && pending.length > limit && pending.length - limit <= 5 && pending.length <= 50) {
+            limit = pending.length;
+        }
+        this.sessionWords = limit === -1 ? pending : pending.slice(0, limit);
         this.prefillExamples(this.sessionWords.slice(0, 100)); // 错题复习词同样补例句
         this.currentWordIndex = 0;
         this.sessionResults = { correct: 0, wrong: 0, unknown: 0 };
@@ -13186,6 +13378,8 @@ ${example ? `- 例句：${example}` : ''}
 
     // 「就练到这里」（学习 / 艾宾浩斯复习）：回滚无效练习后进入结算画面
     finishLearningEarly() {
+        // 先把待执行的作答统计跑完再回滚：否则回滚后延迟任务再把 SM-2 写回去，无效练习又被计入
+        this._flushDeferredStats();
         this._rollbackInvalidPractice();
         if (this.autoNextTimer) { clearTimeout(this.autoNextTimer); this.autoNextTimer = null; }
         if (typeof this.clearRememberCountdown === 'function') this.clearRememberCountdown();
@@ -13526,10 +13720,93 @@ ${example ? `- 例句：${example}` : ''}
         if (this._autoSoundTimer) { clearTimeout(this._autoSoundTimer); this._autoSoundTimer = null; }
     }
 
+    // 立即掐断当前所有发音：本地/在线音频、系统语音队列、待播定时器与预取语音
+    _stopAllSpeech() {
+        this._stopCurrentAudio();
+        try {
+            const a = this._ttsAudioEl;
+            if (a) {
+                a.oncanplay = a.onerror = null;
+                try { a.pause(); } catch (e) { /* 忽略 */ }
+                a.removeAttribute('src');
+            }
+        } catch (e) { /* 忽略 */ }
+        try {
+            if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel();
+        } catch (e) { /* 忽略 */ }
+        this.preparedUtterance = null;
+        if (this.speakTimeout) { clearTimeout(this.speakTimeout); this.speakTimeout = null; }
+    }
+
+    // 单词发音屏蔽：按单词（忽略大小写）记录在设置里，跨词书/跨会话生效
+    _wordSoundKey(word) {
+        return String(word == null ? '' : word).trim().toLowerCase();
+    }
+
+    // 读取「屏蔽发音」映射：内存设置优先；缺失时从个人配置恢复。
+    // 保存设置面板会用新对象整体替换 this.settings，若不做兜底，本会话会丢失该表，
+    // 之后再屏蔽新词还会把配置里已保存的旧词覆盖掉。
+    _mutedMap() {
+        let map = this.settings && this.settings.mutedPronunciation;
+        if (!map || typeof map !== 'object') {
+            try {
+                const cfg = Storage.getUserConfig();
+                map = cfg && cfg.basicSettings && cfg.basicSettings.mutedPronunciation;
+            } catch (e) { map = null; }
+            if (!map || typeof map !== 'object') map = {};
+            if (!this.settings) this.settings = {};
+            this.settings.mutedPronunciation = map;
+        }
+        return map;
+    }
+
+    isWordSoundMuted(word) {
+        const key = this._wordSoundKey(word);
+        if (!key) return false;
+        return !!this._mutedMap()[key];
+    }
+
+    // 同步三张卡片左上角发音按钮的「屏蔽」状态（斜杠样式由 CSS 绘制）
+    updateSoundButtons() {
+        const word = this.sessionWords[this.currentWordIndex];
+        if (!word) return;
+        const muted = this.isWordSoundMuted(word.word);
+        ['soundBtn1', 'soundBtn2', 'soundBtn3'].forEach((id) => {
+            const btn = document.getElementById(id);
+            if (!btn) return;
+            btn.classList.toggle('is-muted', muted);
+            btn.title = muted ? '取消屏蔽该词发音' : '屏蔽该词发音';
+            btn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+        });
+    }
+
+    // 点击发音按钮：切换当前词是否屏蔽发音（不直接朗读）
+    toggleWordSoundMute() {
+        const word = this.sessionWords[this.currentWordIndex];
+        if (!word) return;
+        const key = this._wordSoundKey(word.word);
+        if (!key) return;
+        const map = this._mutedMap();
+        const nextMuted = !map[key];
+        if (nextMuted) map[key] = true;
+        else delete map[key];
+        this.settings.mutedPronunciation = map;
+        try {
+            Storage.saveSettings({ mutedPronunciation: map });
+        } catch (e) { /* 游客或存储不可用时仅本会话生效 */ }
+        // 屏蔽要当场生效：立即掐断正在播放的发音（音频 + 系统语音队列 + 待播定时器）
+        if (nextMuted) this._stopAllSpeech();
+        this.updateSoundButtons();
+        this.showToast(nextMuted ? '已屏蔽该词发音' : '已恢复该词发音', nextMuted ? 'info' : 'success');
+        if (!nextMuted) this.playSound(); // 恢复时试听一次
+    }
+
     // 播放发音（用于学习模式）
     playSound() {
         const word = this.sessionWords[this.currentWordIndex];
         if (!word) return;
+        // 该词被标记「屏蔽发音」：自动发音、点音标、点喇叭都不再朗读
+        if (this.isWordSoundMuted(word.word)) return;
         this.speak(word.word);
         
         // 如果是拼写模式，重新聚焦输入框（修复焦点丢失问题）
@@ -13541,6 +13818,8 @@ ${example ? `- 例句：${example}` : ''}
     // 通用发音方法（可用于任何单词）
     speak(wordText, callbacks) {
         if (!wordText) return;
+        // 被屏蔽发音的词：任何后续调用（含音频超时后的回退链）都不得再出声
+        if (this.isWordSoundMuted(wordText)) return;
         // Edge 在线引擎：一律走在线 Edge 声优（随机音色多样），不播本地离线音频（本地只有单一固定声线）
         if (this.settings.voiceEngine === 'edge') {
             this._speakFallback(wordText, callbacks);
@@ -13568,6 +13847,8 @@ ${example ? `- 例句：${example}` : ''}
     // 原有在线/系统发音流程（本地离线音频不存在时回退到这里）
     _speakFallback(wordText, callbacks) {
         if (!wordText) return;
+        // 被屏蔽发音的词：音频加载失败/超时后的延迟回退同样不允许出声
+        if (this.isWordSoundMuted(wordText)) return;
 
         try {
             // 如果已经为该单词预取了 utterance，直接立刻播放并清除预取缓存（跳过防抖延时）
@@ -13616,6 +13897,8 @@ ${example ? `- 例句：${example}` : ''}
             // 防抖：延迟播放，避免快速切换导致的中断
             this.speakTimeout = setTimeout(() => {
                 try {
+                    // 防抖等待期间被标记屏蔽：直接放弃这次播放
+                    if (this.isWordSoundMuted(wordText)) return;
                     // Edge 在线神经语音模式
                     if (this.settings.voiceEngine === 'edge') {
                         if (speechSynthesis.speaking) {
@@ -14573,6 +14856,13 @@ ${example ? `- 例句：${example}` : ''}
     // 打开设置
     openSettings() {
         document.getElementById('settingsModal').classList.remove('hidden');
+        // 以当前用户配置为准刷新一次：侧栏/封面等视图可能在配置从 user/ 文件回填前就加载了设置，
+        // 内存里仍是默认值，直接显示会把已保存的开关（如显示词根词缀词典）误显示为关闭
+        try {
+            if (typeof Storage !== 'undefined' && Storage.getUserConfig && Storage.getUserConfig()) {
+                this.settings = Storage.loadSettings();
+            }
+        } catch (e) { /* 忽略 */ }
         
         // 加载当前设置
         // 学习模式 - 使用多选交互逻辑
@@ -14640,6 +14930,12 @@ ${example ? `- 例句：${example}` : ''}
 
         // 跟随系统/Obsidian 主题（默认开启：未设置过时勾选）
         document.getElementById('followSystemTheme').checked = this.settings.followSystemTheme !== false;
+
+        // 显示词根词缀词典（查词详情底部的灰底引用块，默认关闭）
+        {
+            const rootRefsEl = document.getElementById('showRootDictRefs');
+            if (rootRefsEl) rootRefsEl.checked = this.settings.showRootDictRefs === true;
+        }
 
         // 主题样式：回填当前 CEFR 色库选中态
         this.syncCefrThemeCards(this.settings.cefrTheme || 'color_1');
@@ -14982,6 +15278,8 @@ ${example ? `- 例句：${example}` : ''}
             },
             defaultCover: this._getSavedDefaultCover(),
             followSystemTheme: document.getElementById('followSystemTheme').checked, // 跟随系统/Obsidian 主题
+            // 查词详情底部显示「词根词缀词频 / 优词词根」引用块
+            showRootDictRefs: !!(document.getElementById('showRootDictRefs') && document.getElementById('showRootDictRefs').checked),
             cefrTheme: this._pendingCefrTheme || this.settings.cefrTheme || 'color_1', // CEFR 六级色库（页面设置-主题样式，点选即已预览，此处落盘）
             fontCN: this._pendingFontCN !== undefined ? this._pendingFontCN : (this.settings.fontCN || ''), // 中文字体（页面设置-主题样式）
             fontEN: this._pendingFontEN !== undefined ? this._pendingFontEN : (this.settings.fontEN || ''), // 英文字体（页面设置-主题样式）
@@ -15058,17 +15356,19 @@ ${example ? `- 例句：${example}` : ''}
         this.updateSelectProUI();
     }
 
-    // 该学习模式是否有 Pro 分支（目前仅「看单词选释义」selectOnly 有）
+    // 该学习模式是否有 Pro 分支（「看单词选释义」selectOnly、「记得么」rememberOnly）
     _modeHasProBranch(modeValue) {
-        return modeValue === 'selectOnly';
+        return modeValue === 'selectOnly' || modeValue === 'rememberOnly';
     }
 
-    // 词书设置弹窗当前目标词书的 Pro 生效态：词书若显式设置过 selectProMode 则以其为准，
+    // 词书设置弹窗当前目标词书某模式的 Pro 生效态：词书若显式设置过对应字段则以其为准，
     // 否则沿用全局设置（供弹窗触发器文案与行内开关初值共用）
-    _effectiveBookProOn() {
+    _effectiveBookProOn(modeValue) {
         const book = this.currentSettingsBookId ? Storage.getBook(this.currentSettingsBookId) : null;
-        if (book && typeof book.selectProMode === 'boolean') return book.selectProMode;
-        return !!this.settings.selectProMode;
+        const isRemember = modeValue === 'rememberOnly';
+        const field = isRemember ? 'rememberProMode' : 'selectProMode';
+        if (book && typeof book[field] === 'boolean') return book[field];
+        return !!(isRemember ? this.settings.rememberProMode : this.settings.selectProMode);
     }
 
     // 「例句填充」选定词典变更即落盘（页面设置下拉切换时调用）
@@ -16656,8 +16956,85 @@ ${example ? `- 例句：${example}` : ''}
         }
     }
 
+    // 艾宾浩斯复习：结算前把「剩余到期且本轮尚未练过」的词并入本轮继续练，
+    // 避免出现「本轮 1 · 剩余 1」这种零散收尾轮；常规合计不超 50，
+    // 若本轮已满 50，只剩 ≤5 个尾巴时允许并入（最多 55）。
+    _sm2MergeTailAtEnd() {
+        if (!this._isSm2Review || this._isReviewRound) return false;
+        const due = Storage.getDueWords({ ahead: !!this._sm2AheadMode });
+        if (!due.length) return false;
+        const inRound = new Set((this.sessionWords || []).map(w => String(w && w.word || '').trim().toLowerCase()));
+        const added = [];
+        for (let i = 0; i < due.length; i++) {
+            const item = due[i];
+            const norm = String(item.word || '').trim().toLowerCase();
+            if (!norm || inRound.has(norm)) continue;
+            const book = Storage.getBook(item.bookId);
+            if (!book || !Array.isArray(book.words)) continue;
+            const wi = book.words.findIndex(w => w && w.word === item.word);
+            const wordObj = wi >= 0 ? book.words[wi] : null;
+            if (!wordObj || !this.hasMeaning(wordObj)) continue;
+            inRound.add(norm);
+            added.push({ ...wordObj, _bookId: item.bookId, _wordIndex: wi, originalIndex: wi });
+        }
+        if (!added.length) return false;
+        const total = (this.sessionWords || []).length + added.length;
+        // 常规轮次上限 50：合计不超 50 直接并；若本轮已满 50，只剩零星几个（≤5）也并入，
+        // 最多到 55，避免出现「50 + 1」这种多余收尾轮（用户明确要求不再单独开一轮）。
+        const overflowTinyTail = (this.sessionWords || []).length >= 50 && added.length <= 5 && total <= 55;
+        if (total > 50 && !overflowTinyTail) return false;
+        const base = this.sessionWords.length;
+        added.forEach((w, i) => {
+            this.sessionWords.push(w);
+            if (this._roundWords) this._roundWords.push(w);
+            if (this._roundStatus) this._roundStatus.push(null);
+            if (this._roundMasterIdx) this._roundMasterIdx[base + i] = base + i;
+        });
+        this.showToast(`已将剩余 ${added.length} 个到期词并入本轮`, 'info');
+        return true;
+    }
+
+    // 本轮已作答完成的词（按主列表状态判定）：结算时这些词刚复习过，不应再计入「剩余」；
+    // 「就练到这里」提前退出时未作答的词仍保留在剩余队列里。
+    _sm2AnsweredWords() {
+        const set = new Set();
+        const words = this._roundWords || this.sessionWords || [];
+        const status = this._roundStatus || [];
+        words.forEach((w, i) => {
+            const st = status[i];
+            if (st !== 'correct' && st !== 'reviewed') return;
+            const norm = String(w && w.word || '').trim().toLowerCase();
+            if (norm) set.add(norm);
+        });
+        return set;
+    }
+
+    // 剩余可复习的到期词：排除本轮已作答的词、词书/词条已失效或无释义的条目，
+    // 避免结算页显示「剩余 1」却练不了、或反复开出一个单词语义的小轮次。
+    _sm2PendingDue(ahead) {
+        const list = ahead ? Storage.getDueWords({ ahead: true }) : Storage.getDueWords();
+        if (!list.length) return [];
+        const answered = this._sm2AnsweredWords();
+        const out = [];
+        const seen = new Set();
+        list.forEach(item => {
+            const norm = String(item.word || '').trim().toLowerCase();
+            if (!norm || seen.has(norm) || answered.has(norm)) return;
+            const book = Storage.getBook(item.bookId);
+            if (!book || !Array.isArray(book.words)) return;
+            const wordObj = book.words.find(w => w && w.word === item.word);
+            if (!wordObj || !this.hasMeaning(wordObj)) return;
+            seen.add(norm);
+            out.push(item);
+        });
+        return out;
+    }
+
     /** 开始 SM-2 艾宾浩斯复习（ahead=true 为超前练习明日到期单词） */
     startSm2Review(ahead = false) {
+        // 有待执行的作答统计时先落盘，保证按钮上的到期数与实际开练的词数一致
+        this._flushDeferredStats();
+        this._sm2AheadMode = !!ahead; // 记录本轮的队列口径（今日 / 提前明日），结算并入尾巴时按同一队列
         // 本轮开始时全部到期单词：结算页按钮用它显示「本轮复习数/到期总数」，如 50/83
         let allDueWords = ahead
             ? Storage.getDueWords({ ahead: true })
@@ -16726,8 +17103,6 @@ ${example ? `- 例句：${example}` : ''}
         this.lastWordInfo = null;
         this.isReviewMode = true; // 复用复习模式标记，答对不移除错题
         this._isSm2Review = true; // 标记为艾宾浩斯复习会话
-        // 本轮复习词数（结算页按钮「本轮 N · 剩余 M」的 N；M 结算时实时取当前到期数）
-        this._sm2RoundCount = reviewWords.length;
         this.sessionStartIndex = 0;
         this._answerDurations = []; // 重置答题耗时统计
         this._answerRecords = []; // 重置本轮每词耗时记录（结算页散点图）
@@ -19676,6 +20051,19 @@ ${example ? `- 例句：${example}` : ''}
             collect();
         }
 
+        // 兜底：词书末尾只剩零星几个词（如 35 个练完还余 1~3 个）时，若与本轮合计不超过
+        // 单轮上限 50，就并入本轮一次练完，避免多出一轮只练一两个词的零散收尾
+        if (wordsPerSession !== -1 && endIndex < sequence.length) {
+            let tail = 0;
+            for (let i = endIndex; i < sequence.length; i++) {
+                if (learnable(i)) tail++;
+            }
+            if (tail > 0 && tail <= 5 && this.sessionWords.length + tail <= 50) {
+                endIndex = sequence.length;
+                collect();
+            }
+        }
+
         console.log(`📚 [学习模式] 准备学习 ${this.sessionWords.length} 个单词 (${startIndex}→${endIndex}/${sequence.length})`);
 
         if (this.sessionWords.length === 0) {
@@ -20554,7 +20942,7 @@ ${example ? `- 例句：${example}` : ''}
         });
 
         // 将例句拆分为 token 流（保留标点/空格用于最终拼接）
-        const tokens = escapedExample.split(/(\b[\w']+\b)/g);
+        const tokens = escapedExample.split(/([\w']+(?:-[\w']+)*)/g);
         const highlighted = new Array(tokens.length).fill(false);
 
         // 从例句起点开始，依次匹配每个词
@@ -20564,7 +20952,7 @@ ${example ? `- 例句：${example}` : ''}
             if (info.optional) {
                 // 占位符：只检查紧邻的下一个单词 token（避免向前跳跃抓到无关词），命中则并入高亮，否则跳过
                 for (let i = searchIdx; i < tokens.length; i++) {
-                    if (!/\b[\w']+\b/.test(tokens[i]) || highlighted[i]) continue;
+                    if (!/^[\w']+(?:-[\w']+)*$/.test(tokens[i]) || highlighted[i]) continue;
                     if (this._wordMatches(tokens[i].toLowerCase(), info)) {
                         highlighted[i] = true;
                         searchIdx = i + 1;
@@ -20574,7 +20962,7 @@ ${example ? `- 例句：${example}` : ''}
                 continue;
             }
             for (let i = searchIdx; i < tokens.length; i++) {
-                if (!/\b[\w']+\b/.test(tokens[i]) || highlighted[i]) continue;
+                if (!/^[\w']+(?:-[\w']+)*$/.test(tokens[i]) || highlighted[i]) continue;
                 if (this._wordMatches(tokens[i].toLowerCase(), info)) {
                     highlighted[i] = true;
                     searchIdx = i + 1;
@@ -20599,7 +20987,7 @@ ${example ? `- 例句：${example}` : ''}
             if (highlighted[i]) {
                 const start = i;
                 // 向前收集：匹配的单词 token 以及它们之间的非单词 token 都归入同一组
-                while (i < tokens.length && (highlighted[i] || !/\b[\w']+\b/.test(tokens[i]))) {
+                while (i < tokens.length && (highlighted[i] || !/^[\w']+(?:-[\w']+)*$/.test(tokens[i]))) {
                     i++;
                 }
                 runs.push({ start, end: i });
@@ -20644,10 +21032,10 @@ ${example ? `- 例句：${example}` : ''}
         const candidates = this.buildKeywordCandidates(word);
         const candSet = new Set(candidates.map(c => c.toLowerCase()));
 
-        const tokens = escapedExample.split(/(\b[\w']+\b)/g);
+        const tokens = escapedExample.split(/([\w']+(?:-[\w']+)*)/g);
 
         return tokens.map(token => {
-            if (!/\b[\w']+\b/.test(token)) return token;
+            if (!/^[\w']+(?:-[\w']+)*$/.test(token)) return token;
             const tokenLower = token.toLowerCase();
 
             if (tokenLower === targetLower) {
@@ -23380,6 +23768,17 @@ ${example ? `- 例句：${example}` : ''}
                     size: entry.size
                 });
                 this.toggleDictApplied(varName, true);
+                // 清掉该词典的 IndexedDB 解析缓存：重新下载后必须按新文件重建，
+                // 否则旧缓存（可能不完整）会被继续复用，表现为大部分词查不到释义
+                try {
+                    const rq = indexedDB.open('dict-cache', 1);
+                    rq.onsuccess = function () {
+                        try {
+                            const tx = rq.result.transaction('dicts', 'readwrite');
+                            tx.objectStore('dicts').delete(varName);
+                        } catch (e) { /* 忽略 */ }
+                    };
+                } catch (e) { /* 忽略 */ }
                 p.set(1, '安装完成，正在刷新…');
                 this.showToast('词典数据「' + (entry.label || entry.file) + '」已安装并启用', 'success');
                 setTimeout(() => window.location.reload(), 600);
@@ -26292,9 +26691,9 @@ When including options, each must have an "impact" field. Use the available keyw
         // 更新上一题标记
         this.updateSynonymLastBadge();
         
-        // 自动播放测试词发音
+        // 自动播放测试词发音（被屏蔽发音的词不读）
         setTimeout(() => {
-            this.speak(testWordText);
+            if (!this.isWordSoundMuted(testWordText)) this.speak(testWordText);
         }, 300);
     }
     
@@ -26889,7 +27288,7 @@ When including options, each must have an "impact" field. Use the available keyw
     
     // 播放单词发音
     playSynonymAudio() {
-        if (this.synonymCurrentWord) {
+        if (this.synonymCurrentWord && !this.isWordSoundMuted(this.synonymCurrentWord.word)) {
             this.speak(this.synonymCurrentWord.word);
         }
     }
@@ -27755,14 +28154,27 @@ ${head}
     }
 
     // 微信读书 Agent Gateway 调用（划线数据通道）
-    // 官方网关 https://i.weread.qq.com/api/agent/gateway 的 CORS 仅放行 weread.qq.com，浏览器无法直连，
-    // 故需经转发层：优先用设置里的自定义转发地址，否则按候选地址依次探测（同源 → 本机常见端口）；
+    // 官方网关 https://i.weread.qq.com/api/agent/gateway 的 CORS 仅放行 weread.qq.com，浏览器无法直连。
+    // Obsidian 端优先经插件 requestUrl 桥直连（桌面/手机通用、无需本地服务）；
+    // Web 端回退到转发层：优先用设置里的自定义转发地址，否则按候选地址依次探测（同源 → 本机常见端口）；
     // 首个成功的通道会被记住，后续调用直连，免得每次加载书目都重探一遍。
     async _obWereadCall(apiName, params, keyOverride) {
         const key = String(keyOverride || this._obWereadKey() || '').trim();
         if (!key) throw new Error('未配置微信读书 API Key（在应用设置中填写）');
         if (key.indexOf('wrk-') !== 0) throw new Error('微信读书 API Key 格式应为 wrk-xxxxxxxx');
-        const body = JSON.stringify(Object.assign({ api_name: apiName, skill_version: '1.0.5' }, params || {}));
+        const skillVersion = await this._wreResolveSkillVersion();
+        const body = JSON.stringify(Object.assign({ api_name: apiName, skill_version: skillVersion }, params || {}));
+        // Obsidian 插件宿主：优先经 postMessage 桥交给插件用 requestUrl 直连官方网关。
+        // requestUrl 不经过浏览器 CORS，桌面与手机通用，也不依赖内置静态服务端口是否已监听，
+        // 从而做到「打开 Obsidian 即可加载」，无需重载插件或另跑 tools/serve.js
+        if (this._obInObsidianFrame() && typeof Storage !== 'undefined' && Storage && typeof Storage._postMessageBridge === 'function') {
+            try {
+                return await this._obWereadViaBridge(body, key);
+            } catch (e) {
+                // 上游已明确回应（如 Key 失效、Skill 过期）：直接抛出，勿再逐端口重试掩盖真实原因
+                if (e && e.authoritative) throw e;
+            }
+        }
         const custom = (this.settings && this.settings.obWereadProxy || '').trim().replace(/\/+$/, '');
         const targets = [];
         if (custom) targets.push(custom); // 自定义项按完整转发地址使用（可含 /weread）
@@ -27779,12 +28191,38 @@ ${head}
                 return data;
             } catch (e) { lastErr = e; }
         }
-        // 排查建议随宿主而异：Obsidian 端有内置转发通道，不该再让用户去手动跑 serve.js
+        // 排查建议随宿主而异：Obsidian 端已内置直连通道，不该再让用户去手动跑 serve.js
         const inObsidian = ['1', 'obsidian'].indexOf(new URLSearchParams(location.search).get('wmHost') || '') >= 0;
         throw new Error('划线转发通道不可用：' + (lastErr ? lastErr.message : '未知错误')
             + (custom ? '' : (inObsidian
-                ? '。请重载插件以启动内置转发服务后重试'
+                ? '。请检查网络连接是否正常；若插件为旧版本，请更新并重载 Word Memo 后重试'
                 : '。可运行 node tools/serve.js（8377），或在设置中填写「划线转发地址」')));
+    }
+
+    // 是否运行在 Obsidian 插件 iframe 内（桌面端 http://127.0.0.1 与移动端 app:// 均适用）
+    _obInObsidianFrame() {
+        const host = new URLSearchParams(location.search).get('wmHost') || '';
+        return host === 'obsidian' || host === '1'
+            || (window.parent && window.parent !== window && !/^https?:$/.test(location.protocol));
+    }
+
+    // 经插件 requestUrl 直连微信读书官方网关（绕过 CORS，无需本地服务）
+    async _obWereadViaBridge(body, key) {
+        const r = await Storage._postMessageBridge('weread-call', 'POST', { body: body, key: key });
+        const raw = r && r.body;
+        // 插件侧错误（Key 格式、网络失败等）以对象回传；上游真实回包始终是文本
+        if (raw && typeof raw === 'object') {
+            throw new Error(raw.errmsg || raw.errMsg || raw.error || ('桥接 HTTP ' + ((r && r.status) || 0)));
+        }
+        const text = typeof raw === 'string' ? raw : '';
+        if (!text) throw new Error('HTTP ' + ((r && r.status) || 0) + ': 空响应');
+        try {
+            return this._obWereadParse((r && r.status) || 0, text);
+        } catch (e) {
+            // 上游确实回了内容（鉴权失败/版本过期等）：标记为确定性错误，调用方不再逐端口重试
+            e.authoritative = true;
+            throw e;
+        }
     }
 
     // POST JSON 到转发层，返回业务数据（兼容 {code,data} / 裸业务字段两种回包）
@@ -27802,28 +28240,40 @@ ${head}
                 body: body,
                 signal: controller ? controller.signal : undefined
             });
-            const text = await res.text();
-            let data = null;
-            try { data = JSON.parse(text); } catch (e) { data = null; }
-            // 硬约束：回包含 upgrade_info 说明 skill 版本过期，必须中止并提示升级
-            if (data && data.upgrade_info) {
-                throw new Error('微信读书 Skill 版本已过期，请升级后再试：' + (data.upgrade_info.upgrade_url || ''));
-            }
-            if (!res.ok) {
-                // 401 即鉴权失败（上游可能回空体，也可能回 {errcode:-2013,errmsg:"鉴权失败"}）：
-                // 统一给可操作的指引，且必须排在 errcode 判断之前，否则会被原始 errmsg 抢先掩盖
-                if (res.status === 401) {
-                    throw new Error('微信读书 API Key 无效或已过期，请在设置中重新扫码获取（上游：'
-                        + ((data && (data.errmsg || data.errMsg)) || 'HTTP 401') + '）');
-                }
-                throw new Error(`HTTP ${res.status}`);
-            }
-            if (data && data.errcode && data.errcode !== 0) throw new Error(data.errmsg || data.errMsg || `接口错误 ${data.errcode}`);
-            if (!data) throw new Error('HTTP ' + res.status + ': 回包不是有效 JSON');
-            return (data && data.data && typeof data.data === 'object') ? data.data : data;
+            return this._obWereadParse(res.status, await res.text());
         } finally {
             if (timer) clearTimeout(timer);
         }
+    }
+
+    // 解析微信读书网关回包（fetch 转发与插件 requestUrl 桥共用）
+    _obWereadParse(status, text) {
+        let data = null;
+        try { data = JSON.parse(text); } catch (e) { data = null; }
+        // 官方约定：upgrade_info 只是非阻塞升级通知，回包里的业务数据仍应正常使用，
+        // 不得因此中止或重试当次请求（否则旧版本号会把正常的划线数据也拦死）
+        if (data && data.upgrade_info) {
+            // 若回包直接带了最新版本号，顺手更新缓存，后续请求即可自动用新版本
+            const info = data.upgrade_info;
+            const v = info.version || info.latest_version || info.skill_version || info.new_version || '';
+            if (/^\d+(?:\.\d+)+$/.test(String(v))) {
+                this._wereadSkillVersion = String(v);
+                try { localStorage.setItem('wereadSkillVersion', JSON.stringify({ version: String(v), at: Date.now() })); } catch (e) { /* 忽略 */ }
+            }
+            try { console.warn('[微信读书] 有新版本可用：' + (info.upgrade_url || '')); } catch (e) { /* 忽略 */ }
+        }
+        if (status < 200 || status >= 300) {
+            // 401 即鉴权失败（上游可能回空体，也可能回 {errcode:-2013,errmsg:"鉴权失败"}）：
+            // 统一给可操作的指引，且必须排在 errcode 判断之前，否则会被原始 errmsg 抢先掩盖
+            if (status === 401) {
+                throw new Error('微信读书 API Key 无效或已过期，请在设置中重新扫码获取（上游：'
+                    + ((data && (data.errmsg || data.errMsg)) || 'HTTP 401') + '）');
+            }
+            throw new Error(`HTTP ${status}`);
+        }
+        if (data && data.errcode && data.errcode !== 0) throw new Error(data.errmsg || data.errMsg || `接口错误 ${data.errcode}`);
+        if (!data) throw new Error('HTTP ' + status + ': 回包不是有效 JSON');
+        return (data && data.data && typeof data.data === 'object') ? data.data : data;
     }
 
     _obWereadKey() {
@@ -27882,12 +28332,13 @@ ${head}
     //   2. 同源（页面经 http(s) 服务打开时，如 tools/serve.js 的 8377）；
     //   3. 本机常见转发端口：Obsidian 插件内置服务 39217~39226（/weread 带 Access-Control-Allow-Origin: *，
     //      故只要 Obsidian 开着，file:// 直开的 web 端也能借用它）与 tools/serve.js 默认 8377。
-    //      https 页面（如线上版）访问本机端口会被混合内容/私有网络策略拦截，故不添加。
+    //      https 页面（如线上版）访问本机端口会被混合内容/私有网络策略拦截；app:// 移动端本机无服务。
+    //      这两类均不添加，避免无谓的逐端口超时等待
     _obGatewayCandidates() {
         const out = [];
         if (this._obWereadBase) out.push(this._obWereadBase);
         if (/^https?:$/.test(location.protocol) && out.indexOf(location.origin) < 0) out.push(location.origin);
-        if (location.protocol !== 'https:') {
+        if (location.protocol === 'file:' || location.protocol === 'http:') {
             for (let i = 0; i < 10; i++) out.push('http://127.0.0.1:' + (39217 + i));
             out.push('http://127.0.0.1:8377');
         }
@@ -28432,7 +28883,8 @@ ${head}
 
     // ============================================
     // 微信读书划线导出（个人划线 + 想法 → Markdown / CSV）
-    // 数据来源：微信读书 Agent Gateway，经 tools/serve.js 的 POST /weread 转发
+    // 数据来源：微信读书 Agent Gateway；Obsidian 端经插件 requestUrl 桥直连，
+    // Web 端经 tools/serve.js 的 POST /weread 转发
     // 复用原著榜的 _obWereadCall / _obGateway；Key 优先用本应用专用的，留空则沿用原著榜
     // ============================================
 
@@ -28445,6 +28897,35 @@ ${head}
     // 统一走本应用的 Key（复用原著榜的转发通道）
     _wreCall(apiName, params) {
         return this._obWereadCall(apiName, params, this._wreWereadKey());
+    }
+
+    // 自动获取微信读书 Skill 最新版本号，避免 skill_version 硬编码过期后请求被中断。
+    // 优先级：内存缓存 → localStorage（6 小时）→ 插件从官方 skills 包实时解析（zip 内 SKILL.md 的 version）。
+    // 仅在全部通道失败时回落到兜底版本；若网关回包带 upgrade_info 版本号，也会自动更新缓存。
+    async _wreResolveSkillVersion() {
+        if (this._wereadSkillVersion) return this._wereadSkillVersion;
+        let cached = null;
+        try { cached = JSON.parse(localStorage.getItem('wereadSkillVersion') || 'null'); } catch (e) { cached = null; }
+        if (cached && cached.version && Date.now() - (cached.at || 0) < 6 * 3600 * 1000) {
+            this._wereadSkillVersion = cached.version;
+            return cached.version;
+        }
+        let latest = '';
+        if (this._obInObsidianFrame() && typeof Storage !== 'undefined' && Storage && typeof Storage._postMessageBridge === 'function') {
+            try {
+                const r = await Storage._postMessageBridge('weread-skill-version', 'GET', {});
+                const raw = r && r.body;
+                const obj = raw && typeof raw === 'object' ? raw : (typeof raw === 'string' ? JSON.parse(raw) : null);
+                if (obj && /^\d+(?:\.\d+)+$/.test(String(obj.version || ''))) latest = String(obj.version);
+            } catch (e) { /* 自动获取失败：走兜底 */ }
+        }
+        if (latest) {
+            this._wereadSkillVersion = latest;
+            try { localStorage.setItem('wereadSkillVersion', JSON.stringify({ version: latest, at: Date.now() })); } catch (e) { /* 忽略 */ }
+            return latest;
+        }
+        // 兜底值：仅当离线/自动获取失败时使用，保证仍能发起请求（网关会正常返回业务数据）
+        return '1.0.6';
     }
 
     // 进入应用：绑定事件 + 校验 Key（沿用原著榜时先弹确认）
@@ -28466,11 +28947,14 @@ ${head}
             this.wreCefrPick[lv] = wrePick && (lv in wrePick) ? wrePick[lv] !== false : true;
         });
         this.wreSingleMark = wrePrefs.single === true; // 「单一划线」：默认不限制
+        this.wreSingleWordOnly = wrePrefs.singleWord === true; // 「单一词汇」：默认允许收录固定搭配/词组
         this.wreExcludeExisting = wrePrefs.exclude !== false; // 「排除已有词书」：默认勾选
         this._wreExistingCache = null; // 每次进入应用重新读取已有词书/收藏
         this.wreBookLang = this.wreBookLang || this._wreLoadLangCache();
         this._wreLoadToken = this._wreLoadToken || 0;
         this._wreDataToken = this._wreDataToken || 0;
+        // 手动划选词组的浮出按钮（只需创建一次）
+        this._wreInitPickFloat();
 
         if (this._wreEventsBound) {
             this.renderWreBookList();
@@ -28573,6 +29057,14 @@ ${head}
                 const single = e.target.closest('[data-wre-single]');
                 if (single) {
                     this.wreSingleMark = !this.wreSingleMark;
+                    this.syncWreCefrPanel();
+                    this.renderWrePreview();
+                    return;
+                }
+                // 「其他」板块：单一词汇开关（不收录固定搭配/词组，仅取单个单词）
+                const singleWord = e.target.closest('[data-wre-single-word]');
+                if (singleWord) {
+                    this.wreSingleWordOnly = !this.wreSingleWordOnly;
                     this.syncWreCefrPanel();
                     this.renderWrePreview();
                     return;
@@ -28778,7 +29270,10 @@ ${head}
             if (this.wreOnlyEnglish) this.detectWreBookLangs();
         } catch (e) {
             if (token !== this._wreLoadToken) return;
-            listEl.innerHTML = `<div class="ob-empty">加载失败：${this.escapeHtml(e.message || '未知错误')}<br><span class="ob-err-hint">需先运行 node tools/serve.js 启动转发通道，并确认 API Key 有效</span></div>`;
+            const hint = this._obInObsidianFrame()
+                ? '请检查网络连接，并确认「微信读书设置」中的 API Key 有效；Obsidian 端由插件直连，无需启动本地服务'
+                : '需运行 node tools/serve.js 启动转发通道，并确认 API Key 有效';
+            listEl.innerHTML = `<div class="ob-empty">加载失败：${this.escapeHtml(e.message || '未知错误')}<br><span class="ob-err-hint">${hint}</span></div>`;
             this.showToast('加载我的笔记失败', 'info');
         } finally {
             if (btn) { btn.disabled = false; btn.innerHTML = oldHtml; }
@@ -28934,6 +29429,9 @@ ${head}
         if (!book) return;
         this.wreSelectedBook = book;
         this._wreExistingCache = null; // 换书时重新读取已有词书/收藏
+        this._wreLoadManualPicks(book.bookId); // 恢复该书已手动确认的词组
+        const pickFloat = document.getElementById('wrePickFloat');
+        if (pickFloat) pickFloat.classList.remove('show');
         this.renderWreBookList();
 
         const infoEl = document.getElementById('wreBookInfo');
@@ -29168,6 +29666,39 @@ ${head}
         // 「单一划线」开启时，短语/长句划线整体不纳入词书（保留等级染色，仅去掉包围圈）
         const blocked = this.wreSingleMark && fromMark && !this._wreSingleWordMark(raw);
         const excluded = this._wreExcludeSet();
+        // 手动划选确认的词组优先：整段包围标绿，不受「单一词汇/排除已有/等级」影响
+        const manual = this.wreManualPhrases || [];
+        const lowerRaw = raw.toLowerCase();
+        for (let i = 0; i < manual.length; i++) {
+            const m = String(manual[i] || '').toLowerCase();
+            if (!m) continue;
+            // 按整词边界查找，避免 "the" 命中 "there" 之类的词内片段
+            let idx = lowerRaw.indexOf(m);
+            while (idx >= 0 && !(
+                !/[a-z0-9]/.test(lowerRaw.charAt(idx - 1)) &&
+                !/[a-z0-9]/.test(lowerRaw.charAt(idx + m.length))
+            )) {
+                idx = lowerRaw.indexOf(m, idx + 1);
+            }
+            if (idx < 0) continue;
+            const lv = (this.getPhraseCEFRLevel(m) || 'B1').toLowerCase();
+            const shown = raw.slice(idx, idx + m.length);
+            return this.escapeHtml(raw.slice(0, idx)) +
+                `<span class="wre-cefr-pick cefr-${lv}"><span class="wre-cefr-word cefr-${lv}">${this.escapeHtml(shown)}</span><svg class="wre-cefr-ok svg-ic" aria-hidden="true"><use href="#ic-ok"></use></svg></span>` +
+                this.escapeHtml(raw.slice(idx + m.length));
+        }
+        // 词组优先：整段英文固定搭配作为一个单位染色/包围（后面的中文译文原样保留）；
+        // 「单一划线 / 单一词汇」开启时只染色、不包围
+        const ph = this._wreFindPhrase(raw);
+        if (ph) {
+            const lc = (ph.level || this.getPhraseCEFRLevel(ph.text) || 'B1').toLowerCase();
+            const wordHtml = `<span class="wre-cefr-word cefr-${lc}">${this.escapeHtml(ph.text)}</span>`;
+            const noPick = blocked || this.wreSingleWordOnly
+                || (excluded && excluded.has(ph.text.toLowerCase()));
+            const phraseHtml = noPick ? wordHtml
+                : `<span class="wre-cefr-pick cefr-${lc}">${wordHtml}<svg class="wre-cefr-ok svg-ic" aria-hidden="true"><use href="#ic-ok"></use></svg></span>`;
+            return this.escapeHtml(ph.before) + phraseHtml + this.escapeHtml(ph.after);
+        }
         return raw.split(/([A-Za-z][A-Za-z'’\-]*)/).map(part => {
             if (!/^[A-Za-z]/.test(part)) return this.escapeHtml(part);
             const token = part.replace(/['’\-]+$/, '');
@@ -29197,6 +29728,8 @@ ${head}
         }
         const singleEl = panel ? panel.querySelector('[data-wre-single]') : null;
         if (singleEl) singleEl.classList.toggle('on', !!this.wreSingleMark);
+        const singleWordEl = panel ? panel.querySelector('[data-wre-single-word]') : null;
+        if (singleWordEl) singleWordEl.classList.toggle('on', !!this.wreSingleWordOnly);
         const excludeEl = panel ? panel.querySelector('[data-wre-exclude]') : null;
         if (excludeEl) excludeEl.classList.toggle('on', !!this.wreExcludeExisting);
         this._wreSavePrefsCache();
@@ -29213,6 +29746,7 @@ ${head}
             localStorage.setItem('wreCefrPrefs', JSON.stringify({
                 pick: this.wreCefrPick || {},
                 single: this.wreSingleMark === true,
+                singleWord: this.wreSingleWordOnly === true,
                 exclude: this.wreExcludeExisting === true
             }));
         } catch (e) { /* 忽略 */ }
@@ -29249,6 +29783,52 @@ ${head}
         return tokens.filter(w => w.replace(/['’\-]+$/, '').length >= 2).length === 1;
     }
 
+    // 固定搭配/词组识别：截取划线开头的英文连续段（忽略后面的中文译文），
+    // 2~5 个词视为词组（如 hitting a plateau / in the wake of 跟随在…之后 / set sb./sth. apart）；
+    // 返回 { text, level, meaning, before, after }，不是词组时返回 null。
+    // level 取词组内各词的最高 CEFR 等级；meaning 取英文段后紧跟的中文译文（可用于预填释义）。
+    _wreFindPhrase(text) {
+        const raw = String(text == null ? '' : text).trim();
+        if (!raw) return null;
+        // 允许开头有引号/括号；英文段由字母、数字、空格、撇号、连字符、点、斜杠、& 组成
+        const m = /^[\s"'“”‘’(（]*([A-Za-z][A-Za-z0-9'’./&\-]*(?:\s+[A-Za-z0-9'’./&\-]+)*)/.exec(raw);
+        if (!m) return null;
+        let phrase = m[1].replace(/\s+/g, ' ').trim();
+        const tokens = phrase.split(' ').filter(Boolean);
+        if (tokens.length < 2 || tokens.length > 5) return null;
+        // 以句末标点收尾的多半是整句，不当作固定搭配（先去掉右引号/括号再判断）
+        if (/[.!?]$/.test(phrase.replace(/[)"'”’]+$/, ''))) return null;
+        phrase = phrase.replace(/^[.,;:!?]+|[.,;:!?]+$/g, '');
+        if (!phrase) return null;
+        const afterRaw = raw.slice(m[0].length);
+        // 紧跟句末标点的多半是整句，不当作固定搭配
+        if (/^[.!?。！？]/.test(afterRaw)) return null;
+        const order = { A1: 1, A2: 2, B1: 3, B2: 4, C1: 5, C2: 6 };
+        let level = '';
+        tokens.forEach(t => {
+            const w = t.replace(/^['’\-]+|['’\-]+$/g, '');
+            if (w.length < 2) return;
+            const lv = this._wreCefrLevel(w);
+            if (lv && (!level || order[lv] > order[level])) level = lv;
+        });
+        // 词组不按 CEFR 等级过滤：无等级时仍识别为词组（染色/徽标回退到 B1）
+        // 英文段后紧跟的中文部分作为释义（去掉前置标点/连接符）；中文写在词组前面时取前面的中文片段
+        const tail = afterRaw.replace(/^[\s\-–—:：,，.;；、]+/, '').trim();
+        let meaning = /[\u3400-\u9fff]/.test(tail) ? tail : '';
+        if (!meaning) {
+            const zh = raw.match(/[\u3400-\u9fff][\u3400-\u9fffA-Za-z0-9\s，。；、：""''…—\-（）()]*/);
+            if (zh) meaning = zh[0].trim();
+        }
+        const leadLen = m[0].length - m[1].length;
+        return {
+            text: phrase,
+            level,
+            meaning,
+            before: raw.slice(0, leadLen),
+            after: afterRaw
+        };
+    }
+
     // 复数还原单数：去 s / es / ies→y / ves→f(fe) 后若仍是 CEFR 词单中的完整单词则采用，否则保留原形
     _wreSingular(word) {
         const w = String(word || '').toLowerCase();
@@ -29266,6 +29846,89 @@ ${head}
         return w;
     }
 
+    // 选中文本只保留英文部分（去掉中文译文/标点），用于手动划选词组
+    // 保留 / . & 等固定搭配里常见的符号（如 set sb./sth. apart）
+    _wreEnglishOnly(text) {
+        let s = String(text == null ? '' : text);
+        const i = s.search(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/);
+        if (i >= 0) s = s.slice(0, i);
+        return s.replace(/[^A-Za-z0-9'’./&\-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    // 手动划选词组：按书籍保存在浏览器缓存（切换书籍各自独立）
+    _wreManualPicksKey(bookId) {
+        return 'wreManualPicks_' + String(bookId || 'none');
+    }
+    _wreLoadManualPicks(bookId) {
+        let arr = [];
+        try { arr = JSON.parse(localStorage.getItem(this._wreManualPicksKey(bookId)) || '[]'); } catch (e) { arr = []; }
+        this.wreManualPhrases = Array.isArray(arr) ? arr.filter(Boolean) : [];
+    }
+    _wreSaveManualPicks() {
+        try {
+            const id = this.wreSelectedBook && this.wreSelectedBook.bookId;
+            localStorage.setItem(this._wreManualPicksKey(id), JSON.stringify(this.wreManualPhrases || []));
+        } catch (e) { /* 忽略 */ }
+    }
+
+    // 预览区划选文字 → 浮出 ✅「加入词书」按钮（自动识别不到固定搭配时的手动兜底）
+    _wreInitPickFloat() {
+        if (document.getElementById('wrePickFloat')) return;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.id = 'wrePickFloat';
+        btn.className = 'wre-pick-float';
+        btn.innerHTML = '<i class="fi-sr-check"></i><span>加入候选</span>';
+        document.body.appendChild(btn);
+        this._wrePickText = '';
+        // 按下按钮时不取消划选
+        btn.addEventListener('mousedown', (e) => e.preventDefault());
+        btn.addEventListener('click', () => this._wreConfirmManualPick());
+        const hide = () => btn.classList.remove('show');
+        document.addEventListener('mousedown', (e) => {
+            if (e.target === btn || btn.contains(e.target)) return;
+            hide();
+        }, true);
+        document.addEventListener('scroll', hide, true);
+        const onSelect = () => {
+            const sel = window.getSelection ? window.getSelection() : null;
+            if (!sel || sel.isCollapsed || !sel.rangeCount) { hide(); return; }
+            const text = String(sel.toString() || '').trim();
+            const prev = document.getElementById('wrePreview');
+            if (!text || !prev || !prev.contains(sel.anchorNode) || !prev.contains(sel.focusNode)) { hide(); return; }
+            this._wrePickText = text;
+            const rect = sel.getRangeAt(0).getBoundingClientRect();
+            btn.classList.add('show');
+            const bw = btn.offsetWidth || 110;
+            const left = Math.min(window.innerWidth - bw - 8, Math.max(8, rect.left + rect.width / 2 - bw / 2));
+            const top = Math.min(window.innerHeight - 40, rect.bottom + 8);
+            btn.style.left = Math.round(left) + 'px';
+            btn.style.top = Math.round(top) + 'px';
+        };
+        document.addEventListener('mouseup', () => setTimeout(onSelect, 0));
+        document.addEventListener('touchend', () => setTimeout(onSelect, 50));
+    }
+
+    _wreConfirmManualPick() {
+        const btn = document.getElementById('wrePickFloat');
+        if (btn) btn.classList.remove('show');
+        const raw = String(this._wrePickText || '').trim();
+        if (!raw) return;
+        let text = this._wreEnglishOnly(raw);
+        if (!text) text = raw.replace(/\s+/g, ' ').trim();
+        if (!text) return;
+        const key = text.toLowerCase();
+        if (!Array.isArray(this.wreManualPhrases)) this.wreManualPhrases = [];
+        if (!this.wreManualPhrases.includes(key)) {
+            this.wreManualPhrases.push(key);
+            this._wreSaveManualPicks();
+        }
+        try { const sel = window.getSelection(); if (sel) sel.removeAllRanges(); } catch (e) { /* 忽略 */ }
+        this._wrePickText = '';
+        this.renderWrePreview();
+        this.showToast(`已加入候选：${text}`, 'success');
+    }
+
     // 当前「生成词书」将收录的单词（划线正文 + 想法关联的划线原文），按等级勾选去重
     _wreCollectedWords() {
         if (!this.cefrData) this.loadCEFRData();
@@ -29274,9 +29937,38 @@ ${head}
         const excluded = this._wreExcludeSet();
         const out = [];
         const seen = new Set();
-        const add = (text) => {
+        // 同一单词可能先由划线收录、后由想法再次命中：此时把想法内容补挂为 note（已有不覆盖）
+        const pushItem = (item, note) => {
+            if (seen.has(item.word)) {
+                const exist = out.find(x => x.word === item.word);
+                if (exist && note && !exist.note) exist.note = note;
+                return;
+            }
+            if (note) item.note = note;
+            seen.add(item.word);
+            out.push(item);
+        };
+        const add = (text, note) => {
             // 「单一划线」开启时，短语/长句划线整体不收录
             if (this.wreSingleMark && !this._wreSingleWordMark(text)) return;
+            // 固定搭配/词组：默认整体收录（如 hitting a plateau / in the wake of），不再拆成单个词；
+            // 词组不按 CEFR 等级过滤（等级只用于徽标/染色），「单一词汇」开启时跳过此分支、退回逐词收录
+            if (!this.wreSingleWordOnly) {
+                const ph = this._wreFindPhrase(text);
+                if (ph) {
+                    const key = ph.text.toLowerCase();
+                    // 词组已在其他词书/收藏中：不收录整个词组，但仍继续提取其内部单词
+                    if (!(excluded && excluded.has(key))) {
+                        pushItem({
+                            word: key,
+                            level: ph.level || this.getPhraseCEFRLevel(key) || 'B1',
+                            phrase: true,
+                            meaning: ph.meaning || ''
+                        }, note);
+                        return;
+                    }
+                }
+            }
             String(text || '').split(/([A-Za-z][A-Za-z'’\-]*)/).forEach(part => {
                 if (!/^[A-Za-z]/.test(part)) return;
                 const raw = part.replace(/['’\-]+$/, '');
@@ -29285,16 +29977,70 @@ ${head}
                 if (!level || !pick[level]) return;
                 const base = this._wreSingular(raw).toLowerCase();
                 if (excluded && excluded.has(base)) return; // 已在其他词书/收藏中，排除不选
-                if (seen.has(base)) return;
-                seen.add(base);
-                out.push({ word: base, level: this.getWordCEFRLevel(base) || level });
+                pushItem({ word: base, level: this.getWordCEFRLevel(base) || level }, note);
             });
         };
         (this.wreEntries || []).forEach(e => {
-            if (e.kind === '划线') add(e.text);
-            else if (e.kind === '想法') add(e.anchor);
+            if (e.kind === '划线') add(e.text, '');
+            // 「想法」：anchor 是被划线的原文（候选词来源），text 是批注内容 → 继承为该词的我的笔记
+            else if (e.kind === '想法') add(e.anchor, e.text);
+        });
+        // 手动划选确认的词组：无条件收录（不受 CEFR 勾选与「单一词汇/排除已有」影响）
+        (this.wreManualPhrases || []).forEach(phrase => {
+            const key = String(phrase || '').trim().toLowerCase();
+            if (!key || seen.has(key)) return;
+            seen.add(key);
+            out.push({
+                word: key,
+                level: this.getPhraseCEFRLevel(key) || 'B1',
+                phrase: true,
+                manual: true,
+                meaning: this._wrePhraseMeaningFromEntries(key)
+            });
         });
         return out;
+    }
+
+    // 从划线原文里找出手动词组后面的中文译文（如「in the wake of 跟随在…之后」→「跟随在…之后」）
+    _wrePhraseMeaningFromEntries(key) {
+        const k = String(key || '').toLowerCase();
+        if (!k) return '';
+        const list = this.wreEntries || [];
+        for (let i = 0; i < list.length; i++) {
+            const text = String(list[i].text || '');
+            const idx = text.toLowerCase().indexOf(k);
+            if (idx < 0) continue;
+            const tail = text.slice(idx + k.length).replace(/^[\s\-–—:：,，.;；、]+/, '').trim();
+            if (/[\u3400-\u9fff]/.test(tail)) return tail;
+            // 中文写在英文前面时，取词组前紧邻的中文片段
+            const head = text.slice(0, idx).match(/[\u3400-\u9fff][\u3400-\u9fffA-Za-z0-9\s，。；、：""''…—\-（）()]*$/);
+            if (head) return head[0].trim();
+        }
+        return '';
+    }
+
+    // 基础词典查词（带词形/连字符回退）：obsessed→obsess、notoriously→notorious、by-product→byproduct。
+    // 找不到时返回 null（词组通常不在基础词典里，需要使用划线自带的中文译文）。
+    _wreDictEntryFor(word) {
+        const dict = (typeof ENGLISHWORDS_DICT !== 'undefined' && ENGLISHWORDS_DICT) ? ENGLISHWORDS_DICT : null;
+        if (!dict) return null;
+        const w = String(word || '').trim().toLowerCase();
+        if (!w) return null;
+        if (dict[w]) return dict[w];
+        const tries = [];
+        const add = (x) => { if (x && x !== w && tries.indexOf(x) < 0) tries.push(x); };
+        add(w.replace(/-/g, ''));      // by-product → byproduct
+        add(w.replace(/-/g, ' '));
+        add(w + 'al');                 // intrinsic → intrinsical
+        if (/ly$/.test(w)) add(w.slice(0, -2));                 // notoriously → notorious
+        if (/ied$/.test(w)) add(w.slice(0, -3) + 'y');
+        if (/ed$/.test(w)) { add(w.slice(0, -2)); add(w.slice(0, -1)); add(w.slice(0, -2) + 'e'); } // obsessed → obsess
+        if (/ing$/.test(w)) { add(w.slice(0, -3)); add(w.slice(0, -3) + 'e'); }
+        add(this._wreSingular(w));
+        for (let i = 0; i < tries.length; i++) {
+            if (dict[tries[i]]) return dict[tries[i]];
+        }
+        return null;
     }
 
     _wrePreviewItemHtml(e) {
@@ -29342,19 +30088,25 @@ ${head}
         const book = this.wreSelectedBook || {};
         const defaultName = `${book.title || '未命名'} CEFR 词书`;
         const dict = (typeof ENGLISHWORDS_DICT !== 'undefined' && ENGLISHWORDS_DICT) ? ENGLISHWORDS_DICT : {};
+        // 统计有释义（可直接练习）的数量：词组用划线自带译文，单词走基础词典（含词形回退）
+        const usableItems = items.filter(it => {
+            const e = this._wreDictEntryFor(it.word) || dict[it.word];
+            return !!(e && e[1]) || !!(it.meaning && String(it.meaning).trim());
+        }).length;
         const simMap = {};
         const mark = (ok) => ok
             ? '<span class="fill-mark-ok">√</span>'
             : '<span class="fill-mark-missing">-</span>';
 
         const rows = items.map((it, idx) => {
-            const entry = dict[it.word];
+            const entry = this._wreDictEntryFor(it.word) || dict[it.word];
             const phonetic = (entry && entry[0]) ? String(entry[0]).trim() : '';
-            const meaning = (entry && entry[1]) ? String(entry[1]).trim() : '';
+            // 词组通常不在基础词典中：优先用划线里自带的中文译文作释义，便于直接练习
+            const meaning = (entry && entry[1]) ? String(entry[1]).trim() : String(it.meaning || '').trim();
             const cat = (entry && entry[2]) ? (AIService.normalizeCategory(entry[2]) || '') : '';
             return `<tr data-word-idx="${idx}">
                 <td><input type="checkbox" class="wre-book-checkbox" value="${idx}" checked></td>
-                <td class="fill-word-cell">${this.escapeHtml(it.word)}<span class="cefr-level-badge cefr-${it.level.toLowerCase()}">${it.level}</span></td>
+                <td class="fill-word-cell">${this.escapeHtml(it.word)}<span class="cefr-level-badge cefr-${it.level.toLowerCase()}">${it.level}</span>${it.note ? `<i class="fi-rr-comment-alt wre-note-badge" title="将写入我的笔记：${this.escapeAttr(it.note)}"></i>` : ''}</td>
                 <td>${phonetic ? this.escapeHtml(phonetic) : mark(false)}</td>
                 <td>${meaning ? this.escapeHtml(meaning) : mark(false)}</td>
                 <td>${cat ? `<span class="word-list-cat-tag" style="font-size:0.7rem">${this.escapeHtml(this.truncateCategoryPath(cat, this.categoryFilterDisplayLevel || 0))}</span>` : mark(false)}</td>
@@ -29369,8 +30121,9 @@ ${head}
             <div class="basic-words-content fill-dialog-content">
                 <h3><i class="fi-rr-books"></i> 生成词书确认</h3>
                 <p class="basic-words-hint">
-                    本书共识别到 <strong>${items.length}</strong> 个符合所选等级的划线单词，勾选后确认收录：<br>
-                    <span class="fill-mark-ok">√</span> 表示基础词典已有该内容；<span class="fill-mark-missing">-</span> 表示缺失（收录后可在词单中补缺）。
+                    本书共识别到 <strong>${items.length}</strong> 个符合所选等级的划线单词/词组，其中 <strong>${usableItems}</strong> 个有释义可直接练习，勾选后确认收录：<br>
+                    <span class="fill-mark-ok">√</span> 表示基础词典已有该内容；<span class="fill-mark-missing">-</span> 表示缺失（收录后可在词单中补缺）。<br>
+                    带 <i class="fi-rr-comment-alt"></i> 的单词来自「想法」：批注会自动写入该词的「我的笔记」（已有笔记不覆盖）。
                 </p>
                 <div class="basic-words-actions">
                     <button class="btn-text" id="wreBookSelectAll">全选</button>
@@ -29441,13 +30194,13 @@ ${head}
             const nameInput = dialog.querySelector('#wreBookNameInput');
             const bookName = (nameInput && nameInput.value.trim()) || defaultName;
             const words = picked.map(it => {
-                const entry = dict[it.word];
+                const entry = this._wreDictEntryFor(it.word) || dict[it.word];
                 const word = {
                     word: it.word,
                     phonetic: (entry && entry[0]) ? String(entry[0]).trim() : '',
                     definitions: [{
                         pos: '',
-                        meaning: (entry && entry[1]) ? String(entry[1]).trim() : '',
+                        meaning: (entry && entry[1]) ? String(entry[1]).trim() : String(it.meaning || '').trim(),
                         example: ''
                     }]
                 };
@@ -29456,12 +30209,39 @@ ${head}
                 if (simMap[it.word] && simMap[it.word].length) word.similar = simMap[it.word];
                 return word;
             });
+            // 「想法」批注继承为该词的「我的笔记」：仅当原本没有笔记时写入，避免覆盖用户已有内容
+            let noteCount = 0;
+            try {
+                const notes = JSON.parse(localStorage.getItem('wordNotes') || '{}') || {};
+                picked.forEach(it => {
+                    const text = String(it.note || '').trim();
+                    const key = String(it.word || '').trim().toLowerCase();
+                    if (!text || !key) return;
+                    const prev = notes[key];
+                    const prevText = (prev && typeof prev === 'object') ? prev.text : prev;
+                    if (String(prevText || '').trim()) return;
+                    notes[key] = { text: text, ts: Date.now() };
+                    noteCount++;
+                });
+                if (noteCount) {
+                    localStorage.setItem('wordNotes', JSON.stringify(notes));
+                    // 立即把镜像键并回个人配置（wordNotes 随 extras 持久化），避免只留在浏览器缓存
+                    try { Storage.saveUserConfig(Storage.getUserConfig()); } catch (e) { /* 忽略 */ }
+                }
+            } catch (e) { /* 笔记写入失败不影响词书生成 */ }
             const newBook = Storage.addBook({ name: bookName, words });
             this.currentBook = newBook;
             Storage.saveCurrentBook(newBook.id);
             this.loadBooks();
             document.body.removeChild(dialog);
-            this.showToast(`词书「${bookName}」已生成，共 ${words.length} 个单词`, 'success');
+            const usable = words.filter(w => this.hasMeaning(w)).length;
+            const missing = words.length - usable;
+            this.showToast(
+                `词书「${bookName}」已生成：共 ${words.length} 词，可练 ${usable} 词`
+                + (missing ? `（${missing} 个缺释义，可在词单中补缺）` : '')
+                + (noteCount ? `；继承 ${noteCount} 条想法笔记` : ''),
+                'success'
+            );
         });
     }
 
@@ -30126,9 +30906,9 @@ ${head}
         // 更新上一题标记
         this.updateLiyiLastBadge();
         
-        // 自动发音
+        // 自动发音（被屏蔽发音的词不读）
         setTimeout(() => {
-            this.speak(word.word);
+            if (!this.isWordSoundMuted(word.word)) this.speak(word.word);
         }, 300);
     }
 
@@ -32995,10 +33775,10 @@ ${head}
             tSpan.className = 'ai-picker-trigger-id';
             const selected = options.filter(o => o.selected);
             // 词书设置「背诵模式」：选中的模式若启用了 Pro（词书级优先，否则全局），
-            // 在名称后补「 Pro」标识，如「看单词选释义 Pro」
-            const bookProOn = select.id === 'bookSettingsMode' && this._effectiveBookProOn();
+            // 在名称后补「 Pro」标识（看单词选释义 / 记得么各有独立的 Pro 设置）
+            const isBookMode = select.id === 'bookSettingsMode';
             tSpan.textContent = selected.length > 0
-                ? selected.map(o => o.textContent.trim() + (bookProOn && this._modeHasProBranch(o.value) ? ' Pro' : '')).join(' + ')
+                ? selected.map(o => o.textContent.trim() + (isBookMode && this._modeHasProBranch(o.value) && this._effectiveBookProOn(o.value) ? ' Pro' : '')).join(' + ')
                 : '未选择（跟随全局设定）';
             trigger.appendChild(tSpan);
         } else {
@@ -33020,8 +33800,8 @@ ${head}
                 check.className = 'ai-picker-item-check fi-rr-check';
                 item.appendChild(check);
             }
-            // 词书设置「背诵模式」：已选中且有 Pro 分支的模式（目前仅「看单词选释义」）
-            // 在行尾追加一个悬停才显示的 Pro 开关，用于给该词书独立开启/关闭 Pro
+            // 词书设置「背诵模式」：已选中且有 Pro 分支的模式（看单词选释义 / 记得么）
+            // 在行尾追加一个悬停才显示的 Pro 开关，用于给该词书独立开启/关闭该模式的 Pro
             if (select.id === 'bookSettingsMode' && active && this._modeHasProBranch(opt.value)) {
                 this._appendBookProSwitch(item, opt.value);
             }
@@ -33088,15 +33868,22 @@ ${head}
 
     // 词书设置下拉中的 Pro 开关：只在已选中、且有 Pro 分支的模式行尾生成。
     // 复用应用通用 switch（.switch-wrap + .switch-slider），默认隐藏、悬停该行才浮现。
-    // 切换「该词书的独立 selectProMode」并即时落盘；未设置时沿用全局设置。
+    // 切换「该词书的独立 selectProMode / rememberProMode」并即时落盘；未设置时沿用全局设置。
     _appendBookProSwitch(item, modeValue) {
-        const effectiveOn = this._effectiveBookProOn();
+        const isSelect = modeValue === 'selectOnly';
+        const effectiveOn = this._effectiveBookProOn(modeValue);
         const wrap = document.createElement('label');
         wrap.className = 'ai-picker-pro-switch' + (effectiveOn ? ' on' : '');
         wrap.dataset.mode = modeValue;
-        wrap.title = effectiveOn
-            ? '本词书 Pro 已开启（关闭则恢复普通干扰项）'
-            : '为本词书开启 Pro（干扰项改用基础词典的形近/近似词释义）';
+        if (isSelect) {
+            wrap.title = effectiveOn
+                ? '本词书 Pro 已开启（关闭则恢复普通干扰项）'
+                : '为本词书开启 Pro（干扰项改用基础词典的形近/近似词释义）';
+        } else {
+            wrap.title = effectiveOn
+                ? '本词书 Pro 已开启（一目十行快速筛词，关闭则恢复一页一词）'
+                : '为本词书开启 Pro（一目十行快速筛词）';
+        }
         wrap.innerHTML =
             '<span class="ai-picker-pro-switch-label">Pro</span>' +
             '<span class="switch-wrap">' +
@@ -33111,17 +33898,28 @@ ${head}
             const b = this.currentSettingsBookId ? Storage.getBook(this.currentSettingsBookId) : null;
             if (!b) { input.checked = !input.checked; return; }
             const next = input.checked;
-            // 开启前确认基础词典可用（Pro 的硬依赖）；不可用则回退勾选状态
-            if (next && !this.confirmBaseDictForPro()) { input.checked = false; return; }
-            b.selectProMode = next;
+            // 开启前确认基础词典可用（「看单词选释义」Pro 的硬依赖）；不可用则回退勾选状态
+            if (next && isSelect && !this.confirmBaseDictForPro()) { input.checked = false; return; }
+            b[isSelect ? 'selectProMode' : 'rememberProMode'] = next;
             Storage.updateBook(b.id, b);
-            // 正在用这本词书做「看单词选释义」且当前题尚未作答：即时按新口径重算选项
-            const idxNow = this.currentWordIndex;
-            const answered = this.wordFirstResults && this.wordFirstResults[idxNow];
-            if (!answered && this.currentBook && this.currentBook.id === b.id && this.currentMode === 'select') {
-                this.currentBook = Storage.getBook(b.id);
-                const word = this.sessionWords && this.sessionWords[idxNow];
-                if (word) this.generateOptions(word);
+            const isCurrentBook = this.currentBook && this.currentBook.id === b.id;
+            if (isSelect) {
+                // 正在用这本词书做「看单词选释义」且当前题尚未作答：即时按新口径重算选项
+                const idxNow = this.currentWordIndex;
+                const answered = this.wordFirstResults && this.wordFirstResults[idxNow];
+                if (!answered && isCurrentBook && this.currentMode === 'select') {
+                    this.currentBook = Storage.getBook(b.id);
+                    const word = this.sessionWords && this.sessionWords[idxNow];
+                    if (word) this.generateOptions(word);
+                }
+            } else {
+                // 记得么：关闭 Pro 退出浏览页；正在作答时按新口径重画
+                if (isCurrentBook) this.currentBook = Storage.getBook(b.id);
+                if (!next) this._proBrowse = null;
+                if (isCurrentBook && this.currentMode === 'remember' && this._proFocusRef !== this.sessionWords) {
+                    const word = this.sessionWords && this.sessionWords[this.currentWordIndex];
+                    if (word) this.showWord();
+                }
             }
             // 刷新触发器文案（补/去「 Pro」标识）与面板开关态
             this.refreshSettingPicker('bookSettingsMode');

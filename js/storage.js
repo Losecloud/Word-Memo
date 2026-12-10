@@ -2239,7 +2239,21 @@ const Storage = {
         const now = new Date();
         const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
         const tomorrow = new Date(today.getTime() + 86400000);
+        // 到期按「自然日」比较：今天任何时刻到期都算今日到期（原先用 due <= 今日0点，
+        // 会把今天白天的到期词漏到「提前复习明日」里，导致练完又冒出一个复习词）。
+        const dayAfterTomorrow = new Date(tomorrow.getTime() + 86400000);
         const results = [];
+        // 词书缓存：到期队列只保留「能真正练习」的词（词书/词条仍在且有释义）。
+        // 否则已删除/无释义的词会永远留在到期队列里，表现为「剩余 1」却点进去练不了、
+        // 或反复开出一个单词的幽灵轮次。
+        let booksCache = null;
+        const getBookCached = (id) => {
+            if (!booksCache) {
+                booksCache = {};
+                (this.loadBooks() || []).forEach(b => { if (b && b.id) booksCache[b.id] = b; });
+            }
+            return booksCache[id] || null;
+        };
 
         for (const [key, mem] of Object.entries(map)) {
             if (!mem.nextReviewDate) continue;
@@ -2248,10 +2262,24 @@ const Storage = {
             if (bookId && keyBookId !== bookId) continue;
 
             const due = new Date(mem.nextReviewDate);
-            // ahead：仅取明日到期；否则取今日及以前到期
-            const inScope = ahead ? (due > today && due <= tomorrow) : (due <= today);
+            // ahead：明日（自然日）到期；否则今日及以前（含今天白天的任意时刻）到期
+            const inScope = ahead ? (due >= tomorrow && due < dayAfterTomorrow) : (due < tomorrow);
             if (!inScope) continue;
-            results.push({ bookId: keyBookId, word, memory: mem });
+            // 今天刚复习过的词不再计入「提前复习明日」：刚练完（间隔 1 天）的词本就排到明天，
+            // 若立刻显示为「提前复习(1)」，会被误认为上一轮遗漏的重复单词。
+            if (ahead && mem.lastReviewDate) {
+                const lr = new Date(mem.lastReviewDate);
+                if (lr >= today) continue;
+            }
+            const bk = getBookCached(keyBookId);
+            if (!bk || !Array.isArray(bk.words)) continue;
+            const want = this._normWord(word);
+            const wordObj = bk.words.find(w => w && this._normWord(w.word) === want);
+            if (!wordObj) continue;
+            const defs = wordObj.definitions;
+            if (!Array.isArray(defs) || !defs[0] || !String(defs[0].meaning || '').trim()) continue;
+            // 用词书里的实际词形（大小写/写法以词书为准），避免上层按原 key 精确匹配失败
+            results.push({ bookId: keyBookId, word: wordObj.word, memory: mem });
         }
 
         // 按到期时间排序（最急的先）

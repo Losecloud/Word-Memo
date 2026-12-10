@@ -3986,6 +3986,24 @@ body.nebula-word-themed .nebula-card {
     color: var(--primary-color);
 }
 
+/* 该词已屏蔽发音：喇叭上画一道斜杠，颜色退到次要色 */
+.btn-sound.is-muted {
+    color: var(--text-secondary);
+    opacity: 0.65;
+}
+.btn-sound.is-muted::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 20px;
+    height: 2px;
+    border-radius: 2px;
+    background: currentColor;
+    transform: translate(-50%, -50%) rotate(-45deg);
+    pointer-events: none;
+}
+
 .hint-counter {
     font-size: 0.875rem;
     color: var(--text-secondary);
@@ -15500,6 +15518,43 @@ body.spell-cursor-on.spell-typing .letter-slot.active {
     margin-top: 2px;
     font-size: 0.72rem;
     color: var(--text-tertiary);
+}
+
+/* 手动划选词组：预览区提示 + 浮出的「加入词书」✅ 按钮 */
+.wre-pick-hint {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: -2px 0 6px;
+    font-size: 0.72rem;
+    color: var(--text-tertiary);
+}
+.wre-pick-hint i { color: var(--primary-color); }
+.wre-pick-float {
+    position: fixed;
+    z-index: 10050;
+    display: none;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 10px;
+    border: none;
+    border-radius: 16px;
+    background: var(--primary-color);
+    color: #fff;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.4;
+    cursor: pointer;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+.wre-pick-float.show { display: inline-flex; }
+.wre-pick-float:hover { filter: brightness(1.06); }
+/* 生成词书确认弹窗：来自「想法」的单词带批注图标（悬停可看将写入的笔记内容） */
+.wre-note-badge {
+    margin-left: 4px;
+    font-size: 0.8rem;
+    color: var(--primary-color);
+    vertical-align: middle;
 }
 
 .wre-key-question {

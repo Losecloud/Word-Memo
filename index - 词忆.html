@@ -1,6 +1,21 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+    <!-- 清理历史词典解析缓存：重新下载词典后必须丢弃旧的 IndexedDB 缓存，否则会继续显示旧释义 -->
+    <script>
+    (function () {
+        try {
+            var KEY = 'dictCachePurgeEpoch', EPOCH = '2026-11-20-v5';
+            if (localStorage.getItem(KEY) === EPOCH) return;
+            if (!('indexedDB' in window)) return;
+            var rq = indexedDB.deleteDatabase('dict-cache');
+            var done = function () { try { localStorage.setItem(KEY, EPOCH); } catch (e) { /* 忽略 */ } };
+            rq.onsuccess = done;
+            rq.onerror = done;
+            // 被仍打开的引擎页占用而阻塞时不标记，下次启动（引擎页关闭后）再删一次
+        } catch (e) { /* 忽略 */ }
+    })();
+    </script>
     <!-- 防闪烁：同步读取 localStorage 主题，在渲染前设置 data-theme + 内联深色模式 CSS 变量，避免深色模式页面闪烁 -->
     <script>try { var u = localStorage.getItem('wordMemory_currentUser'); var c = u ? JSON.parse(localStorage.getItem('wordMemory_user_json_' + u) || '{}') : {}; var p = new URLSearchParams(location.search); var v = p.get('wmView'); var t; if (v === 'cover') { t = p.get('wmTheme') || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); } else if (!c.basicSettings || c.basicSettings.followSystemTheme !== false) { var q = p.get('wmTheme'); t = q || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); } else { t = c.theme; } if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark'); if (v === 'dict') { document.documentElement.classList.add('wm-sidebar-mode'); } else if (v === 'cover') { document.documentElement.classList.add('wm-cover-mode'); var ct = localStorage.getItem('wordMemory_coverViewType_' + (u || 'guest')); if (ct !== 'nebula' && ct !== 'chaos') ct = 'dandelion'; document.documentElement.classList.add('wm-cover-boot-' + ct); } } catch(e) {}</script>
     <style>
@@ -499,6 +514,46 @@
         }
         .word-note-input::placeholder { color: #b3b7bd; }
         [data-theme="dark"] .word-note-input::placeholder { color: #6b7078; }
+        /* 笔记 Markdown 预览：与输入框同高同位，点击切回编辑 */
+        .word-note-preview {
+            flex: 0 0 auto;
+            height: calc(var(--wn-base, 140px) - 49px);
+            min-height: 1.6em;
+            overflow-y: auto;
+            width: 100%;
+            box-sizing: border-box;
+            font-size: 13px;
+            line-height: 1.6;
+            color: var(--text-primary);
+            padding: 0 4px 0 0;
+            word-break: break-word;
+            cursor: text;
+        }
+        .word-note-preview p { margin: 0 0 4px; }
+        /* 空行占位段落：高度等于一行正文，不加段间距 */
+        .word-note-preview p.note-md-blank { margin: 0; }
+        /* 列表项之间原文有空行：用上间距还原，而不是把空行吞掉（不能插入空 <li>，否则编号会乱） */
+        .word-note-preview li.note-md-gap { margin-top: 1.6em; }
+        .word-note-preview h1, .word-note-preview h2, .word-note-preview h3, .word-note-preview h4 {
+            margin: 6px 0 4px; font-size: 14px; font-weight: 600; line-height: 1.35;
+        }
+        .word-note-preview ul, .word-note-preview ol { margin: 2px 0 4px; padding-left: 20px; }
+        .word-note-preview li { margin: 1px 0; }
+        .word-note-preview blockquote {
+            margin: 4px 0; padding: 2px 0 2px 8px; border-left: 3px solid var(--border-color); color: var(--text-secondary);
+        }
+        .word-note-preview code {
+            padding: 1px 4px; border-radius: 4px; background: var(--hover-bg, #f1f3f5);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+        }
+        .word-note-preview pre {
+            margin: 4px 0; padding: 8px 10px; border-radius: 8px; background: var(--hover-bg, #f1f3f5); overflow-x: auto;
+        }
+        .word-note-preview pre code { padding: 0; background: transparent; }
+        .word-note-preview table { border-collapse: collapse; margin: 4px 0; font-size: 12.5px; }
+        .word-note-preview th, .word-note-preview td { border: 1px solid var(--border-color); padding: 3px 8px; text-align: left; }
+        .word-note-preview th { background: var(--hover-bg, #f5f6f8); font-weight: 600; }
+        .word-note-preview a { color: var(--primary-color); text-decoration: underline; }
         /* 其他单词笔记：命中当前词的相关笔记，淡灰底 + 20px 圆角，置于输入区下方；
            不设最大高度/内部滚动，按实际内容完整展开（整块笔记只有当前笔记输入区可滚动） */
         .word-note-related {
@@ -512,8 +567,10 @@
         .word-note-related-item { font-size: 12px; line-height: 1.55; color: #5f6670; word-break: break-word; }
         .word-note-related-item + .word-note-related-item { margin-top: 8px; }
         [data-theme="dark"] .word-note-related-item { color: #b8bdc5; }
-        .word-note-related-head { font-weight: 600; color: #7a808a; margin-bottom: 2px; }
+        .word-note-related-head { font-weight: 600; color: #7a808a; margin-bottom: 2px; cursor: pointer; }
+        .word-note-related-head:hover { color: var(--primary-color); text-decoration: underline; }
         [data-theme="dark"] .word-note-related-head { color: #9aa0a8; }
+        [data-theme="dark"] .word-note-related-head:hover { color: var(--primary-color); }
         .word-note-related-text { white-space: pre-wrap; }
         /* 「我的笔记」高度拖拽：悬浮在上边界线附近时变为上下拉伸光标，拖动实时改高度 */
         .word-note-resize {
@@ -1187,6 +1244,7 @@
                         <div class="word-note-resize" id="dictLookupNoteResize" title="拖拽调节笔记高度"></div>
                         <div class="word-note-head"><i class="fi-rr-comment-pen"></i> 我的笔记<span class="word-note-word"></span><span class="word-note-date"></span></div>
                         <textarea class="word-note-input" placeholder="暂无笔记" spellcheck="false"></textarea>
+                        <div class="word-note-preview" title="点击编辑" style="display:none"></div>
                         <div class="word-note-related hidden"></div>
                     </div>
                 </div>
@@ -1840,6 +1898,12 @@
                         <!-- 模式1: 看单词选释义 -->
                         <div class="mode-select-meaning" id="modeSelectMeaning">
                             <div class="card-header">
+                                <button class="btn-icon btn-sound" id="soundBtn1" title="屏蔽该词发音">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                                    </svg>
+                                </button>
                                 <!-- 上次答题记录 -->
                                 <div class="last-word-badge" id="lastWordBadge1"></div>
                             </div>
@@ -1880,6 +1944,12 @@
                         <!-- 模式2: 看释义拼单词 -->
                         <div class="mode-spell-word hidden" id="modeSpellWord">
                             <div class="card-header">
+                                <button class="btn-icon btn-sound" id="soundBtn2" title="屏蔽该词发音">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                                    </svg>
+                                </button>
                                 <!-- 上次答题记录 -->
                                 <div class="last-word-badge" id="lastWordBadge2"></div>
                             </div>
@@ -1942,6 +2012,12 @@
                         <!-- 模式3: 记得么 -->
                         <div class="mode-remember hidden" id="modeRemember">
                             <div class="card-header">
+                                <button class="btn-icon btn-sound" id="soundBtn3" title="屏蔽该词发音">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                                    </svg>
+                                </button>
                                 <div class="last-word-badge" id="lastWordBadge3"></div>
                             </div>
                             <div class="word-display">
@@ -3551,6 +3627,7 @@
                                         
 
                                         <div class="wre-section-title" id="wrePreviewTitle">预览</div>
+                                        <div class="wre-pick-hint"><i class="fi-sr-check"></i>可手动划选文字（如固定搭配），点浮出的按钮加入候选，生成词书时一并收录</div>
                                         <div class="wre-preview" id="wrePreview">
                                             <div class="ob-empty">选择书籍后自动拉取划线与想法</div>
                                         </div>
@@ -3638,6 +3715,11 @@
                                             <div class="ai-picker-item wre-cefr-opt" data-wre-single="1" title="仅收录划线为单个单词的情况，短语/长句划线整体不选">
                                                 
                                                 <span class="ai-picker-item-id">单一划线</span>
+                                                <svg class="wre-cefr-check svg-ic" aria-hidden="true"><use href="#ic-ok"></use></svg>
+                                            </div>
+                                            <div class="ai-picker-item wre-cefr-opt" data-wre-single-word="1" title="只收录单个单词：自动识别出的固定搭配/词组不收录，仅取其中的单词">
+                                                
+                                                <span class="ai-picker-item-id">单一词汇</span>
                                                 <svg class="wre-cefr-check svg-ic" aria-hidden="true"><use href="#ic-ok"></use></svg>
                                             </div>
                                         </div>
@@ -4780,6 +4862,15 @@
                         </div>
                     </div>
                     <div class="setting-group">
+                        <label class="setting-label">
+                            <span>显示词根词缀词典</span>
+                            <input type="checkbox" class="setting-checkbox" id="showRootDictRefs">
+                        </label>
+                        <div class="setting-hint">
+                            查词详情下方以灰底引用块显示「词根词缀词频」「优词词根」中与当前词对应的那一条（需已安装对应词典）。
+                        </div>
+                    </div>
+                    <div class="setting-group">
                         <label class="setting-label">例句填充</label>
                         <select class="setting-select" id="exampleFillDict" multiple></select>
                         <div class="setting-hint" id="exampleFillHint">
@@ -5784,7 +5875,7 @@
                         <label for="wreWereadProxy">划线转发地址</label>
                         <input type="text" class="form-input" id="wreWereadProxy" placeholder="留空即用同源转发，通常无需填写">
                         <div class="setting-hint">
-                            官方网关 CORS 仅放行 weread.qq.com，浏览器无法直连，故默认走同源转发：Obsidian 端由插件内置服务直连，Web 端由 <code>node tools/serve.js</code> 直连，两者都无需手动配置。仅当你要改用其它转发服务时才需填写。
+                            官方网关 CORS 仅放行 weread.qq.com，浏览器无法直连。Obsidian 端由插件内置 requestUrl 直连（无需端口与本地服务，打开即可用）；Web 端由 <code>node tools/serve.js</code> 转发。仅当你要改用其它转发服务时才需填写。
                         </div>
                     </div>
                 </div>
@@ -6275,6 +6366,7 @@
         let pendingDisp = ''; // 本次打开的展示用词形
         let altDividerAdded = false; // 是否已在主（精准）与次（近似/形近）分界处画过分隔线
         let wordSourceMap = null; // 词书来源索引（词→词书/收藏词单名称），每次下拉重渲染时重建
+        let wordBookEntryMap = null; // 词书条目索引（词→词书里的单词对象/释义），用于词典查不到时补一条结果
 
         // 词典键与引擎回传的 q 均为小写：统一归一化。
         // 否则首字母大写的词（如 Design）会与 lastQuery / pendingEnter 比对不一致，
@@ -6390,6 +6482,155 @@
             return out.slice(0, 3);
         }
         // 在清单页笔记输入区下方渲染其他单词的相关笔记（无命中则隐藏）
+        // 笔记 Markdown 轻量渲染：加粗/斜体/下划线/删除线/代码/标题/列表/引用/表格/链接
+        function noteInlineMd(s) {
+            let t = String(s == null ? '' : s)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+            t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
+            t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+            t = t.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+            t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+            t = t.replace(/(^|[^_])_([^_\n]+)_/g, '$1<em>$2</em>');
+            t = t.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+            t = t.replace(/&lt;u&gt;([\s\S]*?)&lt;\/u&gt;/g, '<u>$1</u>');
+            t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+            return t;
+        }
+        function noteMdToHtml(src) {
+            const lines = String(src == null ? '' : src).replace(/\r\n?/g, '\n').split('\n');
+            const out = [];
+            let i = 0, listType = '', pendingListGap = false;
+            const closeList = () => { if (listType) { out.push(listType === 'ul' ? '</ul>' : '</ol>'); listType = ''; } pendingListGap = false; };
+            while (i < lines.length) {
+                const line = lines[i];
+                if (/^\s*```/.test(line)) {
+                    closeList();
+                    const buf = [];
+                    i++;
+                    while (i < lines.length && !/^\s*```/.test(lines[i])) {
+                        buf.push(lines[i].replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+                        i++;
+                    }
+                    i++;
+                    out.push('<pre><code>' + buf.join('\n') + '</code></pre>');
+                    continue;
+                }
+                if (/\|/.test(line) && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1]) && /-/.test(lines[i + 1])) {
+                    closeList();
+                    const cells = (r) => r.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((c) => c.trim());
+                    const head = cells(line);
+                    i += 2;
+                    const rows = [];
+                    while (i < lines.length && /\|/.test(lines[i]) && lines[i].trim()) { rows.push(cells(lines[i])); i++; }
+                    let html = '<table><thead><tr>' + head.map((c) => '<th>' + noteInlineMd(c) + '</th>').join('') + '</tr></thead><tbody>';
+                    rows.forEach((r) => { html += '<tr>' + head.map((_, ci) => '<td>' + noteInlineMd(r[ci] || '') + '</td>').join('') + '</tr>'; });
+                    out.push(html + '</tbody></table>');
+                    continue;
+                }
+                const h = /^(#{1,4})\s+(.*)$/.exec(line);
+                if (h) { closeList(); out.push('<h' + h[1].length + '>' + noteInlineMd(h[2]) + '</h' + h[1].length + '>'); i++; continue; }
+                if (/^\s*>/.test(line)) {
+                    closeList();
+                    const buf = [];
+                    while (i < lines.length && /^\s*>/.test(lines[i])) { buf.push(noteInlineMd(lines[i].replace(/^\s*>\s?/, ''))); i++; }
+                    out.push('<blockquote>' + buf.join('<br>') + '</blockquote>');
+                    continue;
+                }
+                if (/^\s*[-*+]\s+/.test(line)) {
+                    if (listType !== 'ul') { closeList(); out.push('<ul>'); listType = 'ul'; }
+                    out.push('<li' + (pendingListGap ? ' class="note-md-gap"' : '') + '>' + noteInlineMd(line.replace(/^\s*[-*+]\s+/, '')) + '</li>');
+                    pendingListGap = false;
+                    i++;
+                    continue;
+                }
+                if (/^\s*\d+[.)]\s+/.test(line)) {
+                    if (listType !== 'ol') { closeList(); out.push('<ol>'); listType = 'ol'; }
+                    out.push('<li' + (pendingListGap ? ' class="note-md-gap"' : '') + '>' + noteInlineMd(line.replace(/^\s*\d+[.)]\s+/, '')) + '</li>');
+                    pendingListGap = false;
+                    i++;
+                    continue;
+                }
+                // 列表项续行（含无缩进的 lazy continuation）：普通文本紧跟在列表项后，
+                // 仍属于当前 <li>。若在这里 closeList，下一个编号会新开 <ol> 从 1 重新计数，
+                // 显示成 1.1.1.2.1. 这类错乱编号。
+                if (listType && line.trim() && !/^\s*(#{1,4}\s+|>|```)/.test(line)) {
+                    const last = out.length - 1;
+                    if (last >= 0 && /<\/li>$/.test(out[last])) {
+                        out[last] = out[last].replace(/<\/li>$/, '<br>' + noteInlineMd(line.trim()) + '</li>');
+                        i++;
+                        continue;
+                    }
+                }
+                if (!line.trim()) {
+                    // 空行后如果还是同类型列表项，保持列表开启，避免编号重置
+                    let j = i + 1;
+                    while (j < lines.length && !lines[j].trim()) j++;
+                    if (listType === 'ol' && j < lines.length && /^\s*\d+[.)]\s+/.test(lines[j])) {
+                        pendingListGap = true;
+                        i = j;
+                        continue;
+                    }
+                    if (listType === 'ul' && j < lines.length && /^\s*[-*+]\s+/.test(lines[j])) {
+                        pendingListGap = true;
+                        i = j;
+                        continue;
+                    }
+                    closeList();
+                    // 空行保留：原文的空行在预览里同样占一整行（首尾多余空行忽略），
+                    // 否则「行与行之间空一行」会被块间距吃掉，看起来像没换行
+                    if (out.length && j < lines.length) {
+                        for (let n = i; n < j; n++) out.push('<p class="note-md-blank"><br></p>');
+                    }
+                    i = j;
+                    continue;
+                }
+                closeList();
+                const para = [line];
+                i++;
+                while (i < lines.length && lines[i].trim()
+                    && !/^\s*([-*+]|\d+[.)])\s+/.test(lines[i])
+                    && !/^\s*#{1,4}\s+/.test(lines[i])
+                    && !/^\s*>/.test(lines[i])) {
+                    para.push(lines[i]);
+                    i++;
+                }
+                out.push('<p>' + para.map(noteInlineMd).join('<br>') + '</p>');
+            }
+            closeList();
+            return out.join('');
+        }
+        // Ctrl/Cmd+B/I/U：给选中文本加粗/斜体/下划线；已包裹时再次按下取消
+        function wrapNoteSelection(ta, kind) {
+            const marks = { b: ['**', '**'], i: ['*', '*'], u: ['<u>', '</u>'] };
+            const mk = marks[kind];
+            if (!mk) return;
+            const v = ta.value;
+            const s = ta.selectionStart, e = ta.selectionEnd;
+            const L = mk[0], R = mk[1];
+            const before = v.slice(Math.max(0, s - L.length), s);
+            const after = v.slice(e, e + R.length);
+            const sel = v.slice(s, e);
+            if (before === L && after === R) {
+                ta.value = v.slice(0, s - L.length) + sel + v.slice(e + R.length);
+                ta.selectionStart = s - L.length;
+                ta.selectionEnd = e - L.length;
+            } else {
+                ta.value = v.slice(0, s) + L + sel + R + v.slice(e);
+                ta.selectionStart = s + L.length;
+                ta.selectionEnd = e + L.length;
+            }
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        function bindNoteShortcuts(ta) {
+            ta.addEventListener('keydown', function (ev) {
+                if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+                const k = String(ev.key || '').toLowerCase();
+                if (k === 'b' || k === 'i' || k === 'u') {
+                    ev.preventDefault();
+                    wrapNoteSelection(ta, k);
+                }
+            });
+        }
         function renderListRelatedNotes(word) {
             if (!listRelatedEl) return;
             listRelatedEl.textContent = '';
@@ -6404,6 +6645,13 @@
                 const h = document.createElement('div');
                 h.className = 'word-note-related-head';
                 h.textContent = '其他笔记 [ ' + it.disp + ' ]：';
+                // 点击小标题：跳到该词（打开其详情并展示原笔记）
+                h.title = '查看 ' + it.disp + ' 的笔记';
+                h.addEventListener('click', function () {
+                    const w = String(it.disp == null ? '' : it.disp).trim();
+                    if (!w) return;
+                    openWord({ w: w.toLowerCase(), disp: w });
+                });
                 const t = document.createElement('div');
                 t.className = 'word-note-related-text';
                 // 笔记正文中高亮匹配到的当前词（精准整词，不区分大小写，保留原文大小写）
@@ -6452,11 +6700,44 @@
                 }
             } catch (e) { /* 忽略 */ }
         }
+        // 清单页笔记：编辑区与 Markdown 预览互斥显示（有内容默认预览，点击预览切回编辑）
+        function paintListNotePreview() {
+            if (!listNoteEl) return;
+            const ta = listNoteEl.querySelector('.word-note-input');
+            const pv = listNoteEl.querySelector('.word-note-preview');
+            if (ta && pv) pv.innerHTML = noteMdToHtml(ta.value);
+        }
+        function setListNoteMode(editing) {
+            if (!listNoteEl) return;
+            const ta = listNoteEl.querySelector('.word-note-input');
+            const pv = listNoteEl.querySelector('.word-note-preview');
+            if (!ta || !pv) return;
+            if (editing || !ta.value.trim()) {
+                pv.style.display = 'none';
+                ta.style.display = '';
+            } else {
+                paintListNotePreview();
+                ta.style.display = 'none';
+                pv.style.display = '';
+            }
+        }
+        // 把清单页尚未落盘的笔记先存到它真正对应的单词上：
+        // 防抖定时器触发时 listNoteWord 可能已经切成下一个词，不能直接用「当前词」落盘，
+        // 否则 A 词的笔记会被写到 B 词名下（表现为笔记串词）。
+        function flushListNotePending() {
+            if (!listNoteTimer) return;
+            clearTimeout(listNoteTimer);
+            listNoteTimer = 0;
+            const ta = listNoteEl && listNoteEl.querySelector('.word-note-input');
+            if (!listNoteWord || !ta) return;
+            saveWordNote(listNoteWord, ta.value);
+        }
         // 在清单页展示某词/短语的笔记
         function showListNote(word, disp) {
             if (!listNoteEl) return;
             const k = String(word == null ? '' : word).toLowerCase().trim();
             if (!k) return;
+            if (k !== listNoteWord) flushListNotePending();
             listNoteWord = k;
             listNoteDisp = String(disp == null || disp === '' ? word : disp);
             const meta = getWordNoteMeta(k);
@@ -6465,6 +6746,7 @@
                 ta.dataset.word = k; // 与详情页一致：回传宿主时据此定位词条
                 ta.value = meta.text || '';
             }
+            setListNoteMode(false); // 有内容时默认显示 Markdown 预览
             const wordEl = listNoteEl.querySelector('.word-note-word');
             if (wordEl) wordEl.textContent = listNoteDisp ? '[ ' + listNoteDisp + ' ]' : '';
             renderListRelatedNotes(k);
@@ -6475,6 +6757,7 @@
         }
         function hideListNote() {
             if (!listNoteEl) return;
+            flushListNotePending();
             listNoteEl.classList.add('hidden');
             listNoteWord = '';
             listNoteDisp = '';
@@ -6487,6 +6770,7 @@
             const text = note == null ? '' : String(note);
             const ta = listNoteEl.querySelector('.word-note-input');
             if (ta && document.activeElement !== ta) ta.value = text;
+            if (document.activeElement !== ta) setListNoteMode(false);
             const dateEl = listNoteEl.querySelector('.word-note-date');
             if (dateEl) dateEl.textContent = text.trim() ? formatListNoteDate(ts || Date.now()) : '';
         }
@@ -6497,11 +6781,21 @@
                 if (dateEl) dateEl.textContent = ta.value.trim() ? formatListNoteDate(Date.now()) : '';
                 if (listNoteTimer) clearTimeout(listNoteTimer);
                 const text = ta.value;
+                // 捕获本次输入对应的词：300ms 后 listNoteWord 可能已切到别的词
+                const wordAtInput = listNoteWord;
                 listNoteTimer = setTimeout(function () {
-                    if (!listNoteWord) return;
-                    saveWordNote(listNoteWord, text);
+                    listNoteTimer = 0;
+                    if (!wordAtInput) return;
+                    saveWordNote(wordAtInput, text);
                 }, 300);
             });
+            if (ta) {
+                bindNoteShortcuts(ta);
+                ta.addEventListener('focus', function () { setListNoteMode(true); });
+                ta.addEventListener('blur', function () { setListNoteMode(false); });
+            }
+            const pv = listNoteEl.querySelector('.word-note-preview');
+            if (pv) pv.addEventListener('click', function () { setListNoteMode(true); if (ta) ta.focus(); });
         }
         // 清单页「我的笔记」高度拖拽调节：拖动上边界实时改高度，松手写入
         // 镜像键 noteHeightList（随用户配置持久化，下次自动复用；与详情页笔记高度互为独立）
@@ -6695,18 +6989,36 @@
         // 每次下拉重渲染时重建（wordSourceMap 置空），词书/收藏增删后即时反映。
         function buildWordSourceMap() {
             const map = new Map();
-            const add = function (w, name) {
+            const entryMap = new Map();
+            const add = function (w, name, obj) {
                 const k = normWord(w);
                 if (!k || !name) return;
                 let arr = map.get(k);
                 if (!arr) { arr = []; map.set(k, arr); }
                 if (arr.indexOf(name) < 0) arr.push(name);
+                // 同时记录词书里的单词对象：词典查不到（尤其固定搭配）时用来补一条「我的词单」结果
+                if (obj && typeof obj === 'object') {
+                    const def = (obj.definitions && obj.definitions[0]) || {};
+                    const meaning = String(def.meaning || obj.meaning || '').trim();
+                    const cur = entryMap.get(k);
+                    if (!cur) {
+                        entryMap.set(k, {
+                            word: obj.word || obj.name || w,
+                            meaning: meaning,
+                            phonetic: String(obj.phonetic || '').trim(),
+                            category: String(obj.category || '').trim(),
+                            source: name
+                        });
+                    } else if (!cur.meaning && meaning) {
+                        cur.meaning = meaning;
+                    }
+                }
             };
             try {
                 const books = (typeof Storage !== 'undefined' && Storage.loadBooks) ? (Storage.loadBooks() || []) : [];
                 books.forEach(function (book) {
                     if (!book || !book.name || !Array.isArray(book.words)) return;
-                    book.words.forEach(function (x) { add((x && (x.word || x.name)) || x, book.name); });
+                    book.words.forEach(function (x) { add((x && (x.word || x.name)) || x, book.name, x); });
                 });
             } catch (e) { /* 忽略 */ }
             try {
@@ -6716,19 +7028,25 @@
                 lists.forEach(function (l) {
                     if (!l || !l.id || !l.name) return;
                     if (l.id === 'favorites') {
-                        globalFavs.forEach(function (f) { add((f && (f.word || f.name)) || f, l.name); });
+                        globalFavs.forEach(function (f) { add((f && (f.word || f.name)) || f, l.name, f); });
                     } else {
                         const ws = (app && typeof app.getFavoriteListWords === 'function') ? app.getFavoriteListWords(l.id) : (l.words || []);
-                        (ws || []).forEach(function (x) { add((x && (x.word || x.name)) || x, l.name); });
+                        (ws || []).forEach(function (x) { add((x && (x.word || x.name)) || x, l.name, x); });
                     }
                 });
             } catch (e) { /* 忽略 */ }
+            wordBookEntryMap = entryMap;
             return map;
         }
         // 查该词在用户词书 / 收藏词单中的来源名称列表（无则返回空数组）
         function wordSourceNames(w) {
             if (!wordSourceMap) wordSourceMap = buildWordSourceMap();
             return wordSourceMap.get(normWord(w)) || [];
+        }
+        // 查该词在用户词书 / 收藏词单中的条目（含释义，无则返回 null）
+        function wordBookEntry(w) {
+            if (!wordSourceMap) wordSourceMap = buildWordSourceMap();
+            return (wordBookEntryMap && wordBookEntryMap.get(normWord(w))) || null;
         }
         // 构建单个结果项（词典词/近似词/形近词共用）
         function createItem(it) {
@@ -7294,6 +7612,13 @@
             }
             const empty = results.querySelector('.dl-empty');
             if (empty) empty.remove();
+            // 引擎已把基础词典当普通词典返回了该词（清单里已有同名条目）：不再重复追加，
+            // 否则「flake 基础词典」会出现两行
+            const engineBase = Array.prototype.some.call(results.querySelectorAll('.dl-item'), function (el) {
+                const it = el.__data;
+                return it && it.dict === 'ENGLISHWORDS_DICT' && !it.fuzzy && !it.similar && !it.reverse && String(it.w || '').toLowerCase() === w;
+            });
+            if (engineBase) return;
             const preview = (String(entry.phonetic || '') + ' ' + String(entry.meaning || '')).trim().slice(0, 110);
             // 附加场景类别
             let catTags = '';
@@ -7307,6 +7632,45 @@
             // 放在分隔线紧挨的上方（主结果区末尾）：已有主次分隔线则插入其前，否则追加到末尾
             const divider = results.querySelector('.dl-alt-divider');
             if (divider) results.insertBefore(item, divider);
+            else results.appendChild(item);
+        }
+        // 词单补充条目：词典里查不到（尤其固定搭配），但该词存在于用户词书/收藏词单时，
+        // 在清单里补一条「我的词单」结果（显示释义与来源），点击可看释义与笔记。
+        function appendBookWordItem(q) {
+            const key = normWord(q);
+            if (!key) return;
+            // 已有同名真实词典结果：不重复（词典条目本身已带词书来源 tag）
+            if (hasExactLocalResult(key)) return;
+            // 已有同名条目（含基础词典兜底 / 形近）：不重复
+            const exists = Array.prototype.some.call(results.querySelectorAll('.dl-item'), function (el) {
+                const it = el.__data;
+                return it && String(it.w || '').toLowerCase() === key;
+            });
+            if (exists) return;
+            const entry = wordBookEntry(key);
+            if (!entry) return;
+            const empty = results.querySelector('.dl-empty');
+            if (empty) empty.remove();
+            const preview = entry.meaning
+                ? entry.meaning.slice(0, 120)
+                : '（词单中的单词，暂无释义）';
+            const item = createItem({
+                w: entry.word || q,
+                disp: lastQueryDisp || q,
+                dict: '',
+                dictName: '我的词单',
+                preview: preview,
+                baseFallback: true,
+                bookBase: {
+                    phonetic: entry.phonetic,
+                    meaning: entry.meaning,
+                    category: entry.category,
+                    __title: '📖 我的词单'
+                }
+            });
+            // 放在 AI 在线翻译入口之前（AI 入口固定在最末）
+            const aiEl = results.querySelector('.dl-ai-entry');
+            if (aiEl) results.insertBefore(item, aiEl);
             else results.appendChild(item);
         }
         // 详情模式：下拉直接展示词条释义（iframe 铺满下拉宽度）
@@ -7328,7 +7692,10 @@
             // 形近词 / 中文逆向查词 / 基础词典兜底：首选词典可能查不到，附带基础词典（englishwords-dict.js）条目，
             // 引擎保留"查不到"提示并在下方展示基础词典详情
             let base = null;
-            if ((it.similar || it.reverse || it.baseFallback) && window.NebulaCover && typeof window.NebulaCover.lookup === 'function') {
+            if (it && it.bookBase) {
+                // 词单条目：词典里没有该词（固定搭配等），直接用词书里的释义作为详情兜底
+                base = it.bookBase;
+            } else if ((it.similar || it.reverse || it.baseFallback) && window.NebulaCover && typeof window.NebulaCover.lookup === 'function') {
                 base = window.NebulaCover.lookup(it.w);
             }
             // 检查该单词是否已收藏（首选自建词单 / 全局收藏 / 任意词书收藏标记），告知引擎以正确显示星标初始状态
@@ -7666,11 +8033,18 @@
                 // 兜底：保证「AI在线翻译」入口始终钉在主结果区末尾（分隔线上方）；
                 // 历史查询视图不追加（那是最近记录清单，不是某词的检索结果）
                 if (!d.recent) ensureAiEntry(d.q);
+                // 词单补充条目：词典里查不到（尤其固定搭配），但用户词书/收藏词单里有该词时，
+                // 在清单里显示一条「我的词单」结果；有条目后清单页笔记不再重复展开（条目详情自带笔记区）
+                if (!d.recent && !/[\u4e00-\u9fa5]/.test(String(d.q || ''))) appendBookWordItem(d.q);
                 // 清单页「我的笔记」：查英文词且本地无任何词条（已启用词典与基础词典均无）时，
                 // 在清单底部展开该词/短语的笔记，便于为查不到释义的词（尤其固定短语）就地记笔记；
                 // 有本地词条则收起（详情页已提供笔记）
                 if (!d.recent && !/[\u4e00-\u9fa5]/.test(String(d.q || ''))) {
-                    if (hasExactLocalResult(d.q)) hideListNote();
+                    // 详情视图已展示时不再展开清单页笔记：详情页自带「我的笔记」，
+                    // 两处同时展开会出现两个笔记区（同一词重复显示）
+                    const inDetailView = pendingDetail
+                        || (dropdown.classList.contains('detail') && frame && frame.style.display !== 'none');
+                    if (inDetailView || hasExactLocalResult(d.q)) hideListNote();
                     else showListNote(d.q, lastQueryDisp || d.q);
                 } else {
                     hideListNote();
@@ -7752,6 +8126,13 @@
                 }
                 return;
             }
+            if (d.type === 'note-open-word') {
+                // 详情页「其他笔记」点击小标题：打开对应单词的详情（连带其原笔记）
+                const w = String(d.word == null ? '' : d.word).trim();
+                if (!w) return;
+                openWord({ w: w.toLowerCase(), disp: w });
+                return;
+            }
             if (d.type === 'example-result') {
                 // 引擎返回例句查询结果：优先按请求 id 配对（同一单词并发查询时不会串台）
                 const id = d.id;
@@ -7768,7 +8149,9 @@
                 // 查词详情页「我的笔记」即时编辑：写入镜像键 wordNotes（含时间戳），随用户配置（extras）持久化
                 const noteWord = String(d.word || '').toLowerCase().trim();
                 if (!noteWord) return;
-                saveWordNote(noteWord, d.note);
+                const noteTs = saveWordNote(noteWord, d.note);
+                // 若清单页笔记正处于可见状态且为同一词，同步刷新，避免两处内容不一致
+                refreshListNote(noteWord, d.note, noteTs);
                 return;
             }
             if (d.type === 'favorite') {
@@ -8028,11 +8411,10 @@
         // 背单词模式：点击主词（wordText / 记得么 rememberWordText），在查词下拉中展开首选词典的详细释义
         
         // 从词典引擎查询单词的例句（异步，返回 Promise）。
-        // dict 为可选词典变量名（「例句填充」选定词典）：传入时只在那一本里取
-        // 「第一个释义的第一个例句」，否则跨词典搜索
-        // idx 为例句序号（「浏览词单」刷新时递增）：用于在同一词的多个例句间轮换，默认 0
+        // dict 为可选词典变量名（「例句填充」单选来源）；dicts 为多选来源数组，会把各词典
+        // 全部例句汇总后随机抽一条；exclude 为当前已展示例句，随机时尽量避开
         // resolve 值：{ text: 例句, dictName: 词典显示名 }，供调用方记录「——词典名」来源标注
-        window.lookupExampleFromDict = function (word, dict, idx) {
+        window.lookupExampleFromDict = function (word, dict, idx, exclude, dicts) {
             return new Promise(function (resolve) {
                 if (!word) { resolve({ text: '', dictName: '' }); return; }
                 // 初始化回调存储
@@ -8055,6 +8437,8 @@
                         const msg = { __dictLookup: 1, cmd: 'lookup-example', word: word, id: reqId.replace('id:', '') };
                         if (dict) msg.dict = dict;
                         if (idx) msg.idx = idx;
+                        if (exclude) msg.exclude = String(exclude);
+                        if (Array.isArray(dicts) && dicts.length) msg.dicts = dicts.slice();
                         frame.contentWindow.postMessage(msg, '*');
                     } catch (e) {
                         clearTimeout(timer);
